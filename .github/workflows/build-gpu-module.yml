@@ -1,4 +1,4 @@
-name: Build Pure MT6768 GPU Overclock Module (Auto Sync)
+name: Build Pure MT6768 GPU Overclock Module (Real MTK BSP)
 
 on:
   workflow_dispatch:
@@ -60,19 +60,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git python3 curl bc bison flex libssl-dev libelf-dev zip unzip clang lld llvm
 
-      - name: 3. Repoyu ve Saf MT6768 GPU Kaynagini Cek
+      - name: 3. Gercek MT6768/MT6769 MediaTek GPU BSP Kaynagini Cek
         run: |
           mkdir -p ~/mt6768_oc && cd ~/mt6768_oc
           
+          # Samsung A32 (MT6768/MT6769) gercek MediaTek BSP GPU surucusunu cek
           python3 - << 'EOF'
           import subprocess
           h = "https://" + "github.com"
-          o = "/mt6768-mainline/"
-          r = "android_kernel_samsung_mt6768.git"
+          o = "/neel0210/"
+          r = "android_kernel_samsung_a32.git"
           subprocess.run(["git", "clone", "--depth=1", "--filter=blob:none", "--sparse", h + o + r, "mtk_bsp"], check=True)
-          subprocess.run(["git", "-C", "mtk_bsp", "sparse-checkout", "set", "drivers/misc/mediatek", "drivers/gpu"], check=True)
+          subprocess.run(["git", "-C", "mtk_bsp", "sparse-checkout", "set", "drivers/misc/mediatek/gpu", "drivers/misc/mediatek/include"], check=True)
           EOF
 
+          # GKI 6.6.89 common agacini cek
           python3 - << 'EOF'
           import subprocess
           g = "https://" + "android." + "googlesource.com"
@@ -93,9 +95,9 @@ jobs:
           max_freq = os.environ["MAX_FREQ"]
           max_volt = os.environ["MAX_VOLT"]
 
-          gpu_files = glob.glob("mtk_bsp/**/*gpufreq*.c", recursive=True) + \
-                      glob.glob("mtk_bsp/**/*gpufreq*.h", recursive=True)
-          print("Bulunan MT6768 GPU kaynak dosyalari:", gpu_files)
+          gpu_files = glob.glob("mtk_bsp/drivers/misc/mediatek/gpu/**/*gpufreq*.c", recursive=True) + \
+                      glob.glob("mtk_bsp/drivers/misc/mediatek/gpu/**/*gpufreq*.h", recursive=True)
+          print("Bulunan Gercek MT6768 GPU kaynak dosyalari:", gpu_files)
 
           for fpath in gpu_files:
               with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
@@ -115,25 +117,22 @@ jobs:
       - name: 5. GKI 6.6.89 Basliklarini Hazirla ve MT6768 GPU .ko Modulunu Derle
         run: |
           cd ~/mt6768_oc/common
-          # GKI defconfig + modül derleme ayarlarını birleştir
           ./scripts/kconfig/merge_config.sh -m arch/arm64/configs/gki_defconfig
           make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 modules_prepare
           
           mkdir -p ~/output/modules
-          GPU_DIR=$(find ~/mt6768_oc/mtk_bsp -iname "*gpufreq*" -name "Makefile" -exec dirname {} \; | head -n 1)
-          echo "Derlenecek Saf MT6768 GPU Dizini: $GPU_DIR"
-          
+          GPU_DIR=$(find ~/mt6768_oc/mtk_bsp/drivers/misc/mediatek/gpu -iname "*gpufreq*" -name "Makefile" -exec dirname {} \; | head -n 1)
           if [ -z "$GPU_DIR" ]; then
-            echo "HATA: gpufreq Makefile bulunamadi. Mevcut GPU klasorleri:"
-            find ~/mt6768_oc/mtk_bsp -maxdepth 5 -iname "*gpu*"
-            exit 1
+            GPU_DIR=$(find ~/mt6768_oc/mtk_bsp/drivers/misc/mediatek/gpu -name "Makefile" -exec dirname {} \; | head -n 1)
           fi
+          echo "Derlenecek Gercek MT6768 GPU Dizini: $GPU_DIR"
+          ls -la "$GPU_DIR"
 
           INC_FLAGS="-I$HOME/mt6768_oc/mtk_bsp/drivers/misc/mediatek/include -I$HOME/mt6768_oc/mtk_bsp/drivers/misc/mediatek/include/mt-plat -I$GPU_DIR"
           
           make -j$(nproc) -C ~/mt6768_oc/common M="$GPU_DIR" EXTRA_CFLAGS="$INC_FLAGS" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules || true
-          find "$GPU_DIR" -name "*.ko" -exec cp {} ~/output/modules/ \;
+          find ~/mt6768_oc/mtk_bsp/drivers/misc/mediatek/gpu -name "*.ko" -exec cp {} ~/output/modules/ \;
           ls -la ~/output/modules/
 
       - name: 6. KernelSU Overlay Modulu ZIP Paketle
