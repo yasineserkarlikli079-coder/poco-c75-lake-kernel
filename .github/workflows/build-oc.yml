@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       gpu_max_khz:
-        description: 'Maksimum GPU Frekansi (KHz - Orn: 1000000 = 1000MHz, 1050000 = 1050MHz)'
+        description: 'Maksimum GPU Frekansi (KHz)'
         required: true
         default: '1000000'
       gpu_max_volt:
-        description: 'Maksimum Vgpu Voltaji (uV*100 - Orn: 88750 = 0.8875V, Max: 90000)'
+        description: 'Maksimum Vgpu Voltaji (uV*100)'
         required: true
         default: '88750'
 
@@ -20,9 +20,8 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
           sudo apt-get clean
-          df -h
 
-      - name: 2. Gerekli Paketleri ve Repo Aracini Kur
+      - name: 2. Paketleri Kur
         run: |
           sudo apt-get update
           sudo apt-get install -y git python3 curl openssl bc bison flex libssl-dev libelf-dev zip unzip erofs-utils cpio repo
@@ -36,14 +35,15 @@ jobs:
           git config --global user.email "actions@github.com"
           git config --global color.ui false
           mkdir -p /home/runner/lake-build
-          sed -i 's/83886080/41943040/g' scripts/build.sh
+          sed -i 's/83886080/20971520/g' scripts/build.sh
+          sed -i 's/12000/6000/g' scripts/build.sh
           chmod +x scripts/build.sh tools/*.sh tools/*.py
           scripts/build.sh sync
 
       - name: 5. Imza Zorunlulugunu Gevset ve Cert Build Derle
         run: |
           sed -i 's/CONFIG_MODULE_SIG_FORCE=y/# CONFIG_MODULE_SIG_FORCE is not set/g' /home/runner/lake-build/src/common/arch/arm64/configs/gki_defconfig || true
-          scripts/build.sh cert
+          bash -x scripts/build.sh cert
 
       - name: 6. KMI Sembol Kontrolu
         run: |
@@ -59,22 +59,16 @@ jobs:
           
           python3 - << 'EOF'
           import os, glob, re
-
           max_freq = os.environ.get("MAX_FREQ", "1000000")
           max_volt = os.environ.get("MAX_VOLT", "88750")
-
           gpu_files = glob.glob("dew_src/**/mtk_gpufreq*.c", recursive=True) + glob.glob("dew_src/**/gpufreq*.c", recursive=True)
-          print("Bulunan GPU kaynak dosyalari:", gpu_files)
-
           for fpath in gpu_files:
               with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                   code = f.read()
               orig = code
-
               code = re.sub(r'\b(823000|850000|900000|950000)\b', max_freq, code)
               code = re.sub(r'\b(82500|85000|86250|87500)\b', max_volt, code)
               code = re.sub(r'(freq\s*<=\s*)(900000|950000|1000000)', r'\g<1>1200000', code)
-
               if code != orig:
                   with open(fpath, "w", encoding="utf-8") as f:
                       f.write(code)
@@ -86,9 +80,7 @@ jobs:
           git clone --depth=1 https://github.com ~/AnyKernel3
           cd ~/AnyKernel3
           rm -rf .git README.md
-          
           cp "/home/runner/lake-build/out/dist_cert/Image" ~/AnyKernel3/Image
-          
           cat << 'EOF' > ~/AnyKernel3/anykernel.sh
           properties() { '
           kernel.string=Redmi 14C / POCO C75 GKI 6.6.89 + GPU OC
@@ -98,22 +90,18 @@ jobs:
           do.cleanup=1
           do.cleanuponabort=0
           '; }
-
           block=boot;
           is_slot_device=1;
           ramdisk_compression=auto;
           patch_vbmeta_flag=auto;
-
           . tools/ak3-core.sh;
-
           dump_boot;
           write_boot;
           EOF
-
           mkdir -p ~/output
           zip -r9 ~/output/Redmi14C-Lake-GKI-OC-${{ github.event.inputs.gpu_max_khz }}KHz.zip *
 
-      - name: 9. Flashable ZIP ve Kernel Ciktilarini Yukle
+      - name: 9. Flashable ZIP Yukle
         uses: actions/upload-artifact@v4
         with:
           name: Redmi14C-OC-Kernel-Package
