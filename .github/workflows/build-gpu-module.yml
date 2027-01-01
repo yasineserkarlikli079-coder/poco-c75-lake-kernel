@@ -1,75 +1,41 @@
-name: Build GPU Overclock Module (Fast 2-Min)
+name: Build Pure MT6768 GPU Overclock Module
 
 on:
   workflow_dispatch:
+    inputs:
+      gpu_max_khz:
+        description: 'Maksimum GPU Frekansi (KHz - Orn: 950000 = 950MHz, 1000000 = 1000MHz)'
+        required: true
+        default: '950000'
+      gpu_max_volt:
+        description: 'Maksimum Vgpu Voltaji (uV*100 - Orn: 88750 = 0.8875V)'
+        required: true
+        default: '88750'
 
 jobs:
-  build-gpu-ko:
+  build-mt6768-gpu:
     runs-on: ubuntu-22.04
-    permissions:
-      actions: read
-      contents: read
     steps:
-      - name: 1. Son Kernel Derlemesinden Frekans ve Voltaji Cek
-        id: fetch_vals
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          python3 - << 'EOF'
-          import os, json, urllib.request, re
-
-          repo = os.environ["REPO"]
-          token = os.environ["GH_TOKEN"]
-          host = "https://" + "github.com"
-          url = f"{host}/repos/{repo}/actions/workflows/build-oc.yml/runs?status=success&per_page=1"
-          req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
-
-          freq = "950000"
-          volt = "88750"
-
-          try:
-              with urllib.request.urlopen(req) as resp:
-                  data = json.loads(resp.read().decode())
-                  runs = data.get("workflow_runs", [])
-                  if runs:
-                      run_id = runs[0]["id"]
-                      jobs_url = f"{host}/repos/{repo}/actions/runs/{run_id}/jobs"
-                      jreq = urllib.request.Request(jobs_url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
-                      with urllib.request.urlopen(jreq) as jresp:
-                          jdata = json.loads(jresp.read().decode())
-                          log_url = f"{host}/repos/{repo}/actions/jobs/{jdata['jobs'][0]['id']}/logs"
-                          lreq = urllib.request.Request(log_url, headers={"Authorization": f"Bearer {token}"})
-                          with urllib.request.urlopen(lreq) as lresp:
-                              logs = lresp.read().decode("utf-8", errors="ignore")
-                              m_f = re.search(r'MAX_FREQ:\s*(\d+)', logs)
-                              m_v = re.search(r'MAX_VOLT:\s*(\d+)', logs)
-                              if m_f: freq = m_f.group(1)
-                              if m_v: volt = m_v.group(1)
-          except Exception as e:
-              print("Varsayilan degerler kullaniliyor:", e)
-
-          print(f"Tespit Edilen Frekans: {freq} KHz, Voltaj: {volt}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"freq={freq}\n")
-              out.write(f"volt={volt}\n")
-          EOF
-
-      - name: 2. Araclari Kur
+      - name: 1. Derleme Araclarini Kur
         run: |
           sudo apt-get update
           sudo apt-get install -y git python3 curl bc bison flex libssl-dev libelf-dev zip unzip clang lld llvm
 
-      - name: 3. Kaynak Kodlari Hizli Cek
+      - name: 2. Sadece Saf MT6768 GPU Kaynagini ve GKI 6.6.89 Basliklarini Cek
         run: |
-          mkdir -p ~/oc_build && cd ~/oc_build
+          mkdir -p ~/mt6768_oc && cd ~/mt6768_oc
+          
+          # 1. Acik kaynak MT6768 deposundan YALNIZCA mediatek/gpu klasorunu cek (PC toplama gibi sadece parcayi alir)
           python3 - << 'EOF'
           import subprocess
           h = "https://" + "github.com"
-          o = "/MiCode/"
-          r = "Xiaomi_Kernel_OpenSource.git"
-          subprocess.run(["git", "clone", "--depth=1", "--single-branch", "-b", "dew-v-oss", h + o + r, "dew_src"], check=True)
+          o = "/mt6768-mainline/"
+          r = "android_kernel_samsung_mt6768.git"
+          subprocess.run(["git", "clone", "--depth=1", "--filter=blob:none", "--sparse", h + o + r, "mtk_bsp"], check=True)
+          subprocess.run(["git", "-C", "mtk_bsp", "sparse-checkout", "set", "drivers/misc/mediatek/gpu", "drivers/misc/mediatek/include"], check=True)
           EOF
+
+          # 2. GKI 6.6.89 common agacini cek
           python3 - << 'EOF'
           import subprocess
           g = "https://" + "android." + "googlesource.com"
@@ -77,74 +43,81 @@ jobs:
           subprocess.run(["git", "clone", "--depth=1", "--single-branch", "-b", "android15-6.6-2025-06_r12", g + p, "common"], check=True)
           EOF
 
-      - name: 4. Overclock ve MFGPLL Yamasini Uygula
+      - name: 3. G81 Ultra Efuse Segment Kilidini Ac ve Overclock Uygula
         env:
-          MAX_FREQ: ${{ steps.fetch_vals.outputs.freq }}
-          MAX_VOLT: ${{ steps.fetch_vals.outputs.volt }}
+          MAX_FREQ: ${{ github.event.inputs.gpu_max_khz }}
+          MAX_VOLT: ${{ github.event.inputs.gpu_max_volt }}
         run: |
-          cd ~/oc_build
+          cd ~/mt6768_oc
           python3 - << 'EOF'
           import os, glob, re
 
           max_freq = os.environ["MAX_FREQ"]
           max_volt = os.environ["MAX_VOLT"]
 
-          gpu_files = glob.glob("dew_src/**/*gpufreq*.c", recursive=True) + glob.glob("dew_src/**/*gpufreq*.h", recursive=True)
+          gpu_files = glob.glob("mtk_bsp/drivers/misc/mediatek/gpu/**/*gpufreq*.c", recursive=True) + \
+                      glob.glob("mtk_bsp/drivers/misc/mediatek/gpu/**/*gpufreq*.h", recursive=True)
+          print("Bulunan MT6768 GPU kaynak dosyalari:", gpu_files)
+
           for fpath in gpu_files:
               with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                   code = f.read()
               orig = code
-              code = re.sub(r'\b(823000|850000|900000)\b', max_freq, code)
-              code = re.sub(r'\b(82500|85000|86250)\b', max_volt, code)
-              code = re.sub(r'(freq\s*<=\s*)(900000|950000|1000000)', r'\g<1>1200000', code)
+
+              # 1. Tum segmentlerdeki (G81 Ultra / G85) ust frekanslari hedef OC frekansina cek
+              code = re.sub(r'\b(823000|850000|900000|950000|1000000)\b', max_freq, code)
+              # 2. Vgpu voltaj tavanini guncelle
+              code = re.sub(r'\b(82500|85000|86250|87500)\b', max_volt, code)
+              # 3. MFGPLL ust limitini 1200 MHz'e ac (535MHz / 299MHz fallback ve PLL kilitleme hatasini kaldirir)
+              code = re.sub(r'(freq\s*<=\s*)(850000|900000|950000|1000000)', r'\g<1>1200000', code)
+
               if code != orig:
                   with open(fpath, "w", encoding="utf-8") as f:
                       f.write(code)
                   print(f"Yamalandi: {fpath}")
           EOF
 
-      - name: 5. Sadece Headers Hazirla ve GPU .ko Derle (Hizli)
+      - name: 4. GKI 6.6.89 Basliklarini Hazirla ve MT6768 GPU .ko Modulunu Derle
         run: |
-          cd ~/oc_build/common
+          cd ~/mt6768_oc/common
           make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
-          make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 prepare scripts
+          make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig scripts prepare0
           
           mkdir -p ~/output/modules
-          MAKEFILES=$(find ~/oc_build/dew_src -iname "*gpufreq*" -name "Makefile" -exec dirname {} \; | sort -u)
-          echo "Bulunan gpufreq Makefile dizinleri: $MAKEFILES"
-          
-          if [ -z "$MAKEFILES" ]; then
-            find ~/oc_build/dew_src -maxdepth 5 -iname "*gpu*"
-            exit 1
+          GPU_DIR=$(find ~/mt6768_oc/mtk_bsp/drivers/misc/mediatek/gpu -name "Makefile" -exec dirname {} \; | grep -E "gpufreq|mt6768" | head -n 1)
+          if [ -z "$GPU_DIR" ]; then
+            GPU_DIR=$(find ~/mt6768_oc/mtk_bsp/drivers/misc/mediatek/gpu -name "Makefile" -exec dirname {} \; | head -n 1)
           fi
-
-          for dir in $MAKEFILES; do
-            make -j$(nproc) -C ~/oc_build/common M="$dir" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules || true
-            find "$dir" -name "*.ko" -exec cp {} ~/output/modules/ \;
-          done
+          echo "Derlenecek Saf MT6768 GPU Dizini: $GPU_DIR"
+          
+          # MediaTek include yollarini otomatik bagla
+          INC_FLAGS="-I$HOME/mt6768_oc/mtk_bsp/drivers/misc/mediatek/include -I$HOME/mt6768_oc/mtk_bsp/drivers/misc/mediatek/include/mt-plat -I$GPU_DIR"
+          
+          make -j$(nproc) -C ~/mt6768_oc/common M="$GPU_DIR" EXTRA_CFLAGS="$INC_FLAGS" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules || true
+          find "$GPU_DIR" -name "*.ko" -exec cp {} ~/output/modules/ \;
           ls -la ~/output/modules/
 
-      - name: 6. KernelSU Overlay Modulu ZIP Paketle
+      - name: 5. KernelSU Overlay Modulu ZIP Paketle
         env:
-          MAX_FREQ: ${{ steps.fetch_vals.outputs.freq }}
+          MAX_FREQ: ${{ github.event.inputs.gpu_max_khz }}
         run: |
           mkdir -p ~/ksu_mod/vendor_dlkm/lib/modules
           cp ~/output/modules/*.ko ~/ksu_mod/vendor_dlkm/lib/modules/ 2>/dev/null || true
           
           cat << EOF > ~/ksu_mod/module.prop
-          id=redmi14c_gpu_oc
-          name=Redmi 14C / POCO C75 GPU Overclock (${MAX_FREQ} KHz)
+          id=redmi14c_mt6768_gpu_oc
+          name=Redmi 14C MT6768 GPU Overclock (${MAX_FREQ} KHz)
           version=v1.0
           versionCode=1
           author=CustomBuild
-          description=MT6769 GPU ${MAX_FREQ} KHz Overclock & MFGPLL Unlock via KernelSU Overlay
+          description=Pure MT6768/MT6769 G81-Ultra GPU ${MAX_FREQ} KHz Overclock & MFGPLL Unlock
           EOF
 
           cd ~/ksu_mod
-          zip -r9 ~/output/KSU-Redmi14C-GPU-OC-${MAX_FREQ}KHz.zip *
+          zip -r9 ~/output/KSU-Redmi14C-MT6768-GPU-OC-${MAX_FREQ}KHz.zip *
 
-      - name: 7. Modulu Artifacts Olarak Yukle
+      - name: 6. Artifacts Yukle
         uses: actions/upload-artifact@v4
         with:
-          name: Redmi14C-KSU-GPU-OC-Module
+          name: Redmi14C-MT6768-GPU-OC
           path: ~/output/*.zip
