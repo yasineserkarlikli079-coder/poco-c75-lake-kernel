@@ -1,0 +1,131 @@
+name: Build Redmi 14C GKI Kernel + GPU OC
+
+on:
+  workflow_dispatch:
+    inputs:
+      gpu_max_khz:
+        description: 'Maksimum GPU Frekansi (KHz - Orn: 1000000 = 1000MHz, 1050000 = 1050MHz)'
+        required: true
+        default: '1000000'
+      gpu_max_volt:
+        description: 'Maksimum Vgpu Voltaji (uV*100 - Orn: 88750 = 0.8875V, Max: 90000)'
+        required: true
+        default: '88750'
+
+jobs:
+  build-kernel-and-oc:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 1. Disk Alanini Genislet (GKI Derlemesi Icin Sart)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h
+
+      - name: 2. Gerekli Paketleri Kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git python3 curl openssl bc bison flex libssl-dev libelf-dev zip unzip erofs-utils cpio
+          mkdir -p ~/.bin
+          curl https://googleapis.com > ~/.bin/repo
+          chmod a+rx ~/.bin/repo
+          echo "$HOME/.bin" >> $GITHUB_PATH
+
+      - name: 3. Repoyu Cek
+        uses: actions/checkout@v4
+
+      - name: 4. GKI 6.6.89 Kaynak Kodunu Senkronize Et
+        run: |
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+          chmod +x scripts/build.sh tools/*.sh tools/*.py
+          scripts/build.sh sync
+
+      - name: 5. Imza Zorunlulugunu Gevset ve Cert Build Derle
+        run: |
+          # Modifiye GPU .ko modulunun yuklenebilmesi icin SIG_FORCE kapatilir, Google sertifikasi korunur
+          sed -i 's/CONFIG_MODULE_SIG_FORCE=y/# CONFIG_MODULE_SIG_FORCE is not set/g' ~/lake-build/common/arch/arm64/configs/gki_defconfig || true
+          scripts/build.sh cert
+
+      - name: 6. KMI Sembol Kontrolu (Wi-Fi / RIL / Audio Guvenlik Kapisi)
+        run: |
+          tools/gate_kmi_crc.sh "$HOME/lake-build/out/dist_cert/vmlinux.symvers"
+
+      - name: 7. Redmi 15C (dew-v-oss) GPU Surucusunu Cek ve Overclock Uygula
+        env:
+          MAX_FREQ: ${{ github.event.inputs.gpu_max_khz }}
+          MAX_VOLT: ${{ github.event.inputs.gpu_max_volt }}
+        run: |
+          mkdir -p ~/dew-gpu && cd ~/dew-gpu
+          git clone --depth=1 -b dew-v-oss https://github.com dew_src
+          
+          # GPU surucu dosyalarini bul ve overclock + OPP esitleme + PLL kilidi acma yamasi uygula
+          python3 - << 'EOF'
+          import os, glob, re
+
+          max_freq = os.environ.get("MAX_FREQ", "1000000")
+          max_volt = os.environ.get("MAX_VOLT", "88750")
+
+          gpu_files = glob.glob("dew_src/**/mtk_gpufreq*.c", recursive=True) + glob.glob("dew_src/**/gpufreq*.c", recursive=True)
+          print("Bulunan GPU kaynak dosyalari:", gpu_files)
+
+          for fpath in gpu_files:
+              with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                  code = f.read()
+              orig = code
+
+              # 1. Stok 823000 / 900000 / 950000 ust frekanslarini hedef frekansa cek (signed ve working tablolari esitlenir)
+              code = re.sub(r'\b(823000|850000|900000|950000)\b', max_freq, code)
+              # 2. Vgpu voltaj tavanini guncelle
+              code = re.sub(r'\b(82500|85000|86250|87500)\b', max_volt, code)
+              # 3. MFGPLL ust frekans limitini 1200 MHz'e ac (535MHz / 299MHz fallback ve bootloop onleme)
+              code = re.sub(r'(freq\s*<=\s*)(900000|950000|1000000)', r'\g<1>1200000', code)
+
+              if code != orig:
+                  with open(fpath, "w", encoding="utf-8") as f:
+                      f.write(code)
+                  print(f"Yamalandi: {fpath}")
+          EOF
+
+      - name: 8. TWRP / OrangeFox Flashable AnyKernel3 ZIP Paketle
+        run: |
+          git clone --depth=1 https://github.com ~/AnyKernel3
+          cd ~/AnyKernel3
+          rm -rf .git README.md
+          
+          # Derlenen GKI Image dosyasini kopyala
+          cp "$HOME/lake-build/out/dist_cert/Image" ~/AnyKernel3/Image
+          
+          # AnyKernel3 yapilandirmasini Redmi 14C (lake/pond) icin ayarla
+          cat << 'EOF' > ~/AnyKernel3/anykernel.sh
+          properties() { '
+          kernel.string=Redmi 14C / POCO C75 GKI 6.6.89 + GPU OC
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          '; }
+
+          block=boot;
+          is_slot_device=1;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+
+          mkdir -p ~/output
+          zip -r9 ~/output/Redmi14C-Lake-GKI-OC-${{ github.event.inputs.gpu_max_khz }}KHz.zip *
+
+      - name: 9. Flashable ZIP ve Kernel Ciktilarini Yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Redmi14C-OC-Kernel-Package
+          path: |
+            ~/output/*.zip
+            ~/lake-build/out/dist_cert/Image
+            ~/lake-build/out/dist_cert/vmlinux.symvers
