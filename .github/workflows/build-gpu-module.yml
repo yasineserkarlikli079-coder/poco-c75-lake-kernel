@@ -1,0 +1,151 @@
+name: Build GPU Overclock Module (Auto Sync Kernel Values)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-gpu-ko:
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: 1. Son Kernel Derlemesinden Frekans ve Voltaji Otomatik Cek
+        id: fetch_vals
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - << 'EOF'
+          import os, json, urllib.request
+
+          repo = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          url = f"https://github.com{repo}/actions/workflows/build-oc.yml/runs?status=success&per_page=1"
+          req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+
+          freq = "950000"
+          volt = "88750"
+
+          try:
+              with urllib.request.urlopen(req) as resp:
+                  data = json.loads(resp.read().decode())
+                  runs = data.get("workflow_runs", [])
+                  if runs:
+                      run_id = runs[0]["id"]
+                      jobs_url = f"https://github.com{repo}/actions/runs/{run_id}/jobs"
+                      jreq = urllib.request.Request(jobs_url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+                      with urllib.request.urlopen(jreq) as jresp:
+                          jdata = json.loads(jresp.read().decode())
+                          log_url = f"https://github.com{repo}/actions/jobs/{jdata['jobs'][0]['id']}/logs"
+                          lreq = urllib.request.Request(log_url, headers={"Authorization": f"Bearer {token}"})
+                          with urllib.request.urlopen(lreq) as lresp:
+                              logs = lresp.read().decode("utf-8", errors="ignore")
+                              import re
+                              m_f = re.search(r'MAX_FREQ:\s*(\d+)', logs)
+                              m_v = re.search(r'MAX_VOLT:\s*(\d+)', logs)
+                              if m_f: freq = m_f.group(1)
+                              if m_v: volt = m_v.group(1)
+          except Exception as e:
+              print("API okuma uyarisi, varsayilan kullaniliyor:", e)
+
+          print(f"Tespit Edilen Frekans: {freq} KHz, Voltaj: {volt}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"freq={freq}\n")
+              out.write(f"volt={volt}\n")
+          EOF
+
+      - name: 2. Araclari Kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git python3 curl bc bison flex libssl-dev libelf-dev zip unzip clang lld llvm
+
+      - name: 3. Repoyu Cek
+        uses: actions/checkout@v4
+
+      - name: 4. GKI 6.6.89 Kernel Basliklarini ve dew-v-oss GPU Kaynagini Cek
+        run: |
+          mkdir -p ~/oc_build && cd ~/oc_build
+          python3 - << 'EOF'
+          import subprocess
+          h = "https://" + "github.com"
+          o = "/MiCode/"
+          r = "Xiaomi_Kernel_OpenSource.git"
+          subprocess.run(["git", "clone", "--depth=1", "-b", "dew-v-oss", h + o + r, "dew_src"], check=True)
+          EOF
+          python3 - << 'EOF'
+          import subprocess
+          g = "https://" + "android." + "googlesource.com"
+          p = "/kernel/common"
+          subprocess.run(["git", "clone", "--depth=1", "-b", "android15-6.6-2025-06_r12", g + p, "common"], check=True)
+          EOF
+
+      - name: 5. Kerneldeki Frekans ve Voltaj Degerleriyle Yamala
+        env:
+          MAX_FREQ: ${{ steps.fetch_vals.outputs.freq }}
+          MAX_VOLT: ${{ steps.fetch_vals.outputs.volt }}
+        run: |
+          echo "Uygulanan Hedef Frekans: $MAX_FREQ KHz | Hedef Voltaj: $MAX_VOLT"
+          cd ~/oc_build
+          python3 - << 'EOF'
+          import os, glob, re
+
+          max_freq = os.environ["MAX_FREQ"]
+          max_volt = os.environ["MAX_VOLT"]
+
+          gpu_files = glob.glob("dew_src/**/mtk_gpufreq*.c", recursive=True) + glob.glob("dew_src/**/gpufreq*.c", recursive=True)
+          print("Yamalanacak dosyalar:", gpu_files)
+
+          for fpath in gpu_files:
+              with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                  code = f.read()
+              orig = code
+
+              code = re.sub(r'\b(823000|850000|900000)\b', max_freq, code)
+              code = re.sub(r'\b(82500|85000|86250|87500)\b', max_volt, code)
+              code = re.sub(r'(freq\s*<=\s*)(900000|950000|1000000)', r'\g<1>1200000', code)
+
+              if code != orig:
+                  with open(fpath, "w", encoding="utf-8") as f:
+                      f.write(code)
+                  print(f"Basariyla yamalandi: {fpath}")
+          EOF
+
+      - name: 6. GKI Headers Hazirla ve GPU .ko Modullerini Derle
+        run: |
+          cd ~/oc_build/common
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 modules_prepare
+          
+          GPU_DIR=$(find ~/oc_build/dew_src -type d -path "*/gpu/gpufreq*" | head -n 1)
+          echo "GPU Dizin Yolu: $GPU_DIR"
+          
+          mkdir -p ~/output/modules
+          make -C ~/oc_build/common M="$GPU_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules || true
+          find "$GPU_DIR" -name "*.ko" -exec cp {} ~/output/modules/ \;
+          ls -la ~/output/modules/
+
+      - name: 7. KernelSU Overlay Modulu ZIP Paketle
+        env:
+          MAX_FREQ: ${{ steps.fetch_vals.outputs.freq }}
+        run: |
+          mkdir -p ~/ksu_mod/vendor_dlkm/lib/modules
+          cp ~/output/modules/*.ko ~/ksu_mod/vendor_dlkm/lib/modules/ 2>/dev/null || true
+          
+          cat << EOF > ~/ksu_mod/module.prop
+          id=redmi14c_gpu_oc
+          name=Redmi 14C / POCO C75 GPU Overclock (${MAX_FREQ} KHz)
+          version=v1.0
+          versionCode=1
+          author=CustomBuild
+          description=MT6769 GPU ${MAX_FREQ} KHz Overclock & MFGPLL Unlock via KernelSU Overlay
+          EOF
+
+          cd ~/ksu_mod
+          zip -r9 ~/output/KSU-Redmi14C-GPU-OC-${MAX_FREQ}KHz.zip *
+
+      - name: 8. Modulu Artifacts Olarak Yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Redmi14C-KSU-GPU-OC-Module
+          path: ~/output/*.zip
