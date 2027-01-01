@@ -40,10 +40,9 @@ jobs:
           chmod +x scripts/build.sh tools/*.sh tools/*.py
           scripts/build.sh sync
 
-      - name: 5. Imza Zorunlulugunu Gevset ve Cert Build Derle
+      - name: 5. Cert Build Derle
         run: |
-          sed -i 's/CONFIG_MODULE_SIG_FORCE=y/# CONFIG_MODULE_SIG_FORCE is not set/g' /home/runner/lake-build/src/common/arch/arm64/configs/gki_defconfig || true
-          bash -x scripts/build.sh cert
+          scripts/build.sh cert
 
       - name: 6. KMI Sembol Kontrolu
         run: |
