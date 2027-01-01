@@ -22,14 +22,11 @@ jobs:
           sudo apt-get clean
           df -h
 
-      - name: 2. Gerekli Paketleri ve Google Repo Aracini Kur
+      - name: 2. Gerekli Paketleri ve Repo Aracini Kur
         run: |
           sudo apt-get update
-          sudo apt-get install -y git python3 curl openssl bc bison flex libssl-dev libelf-dev zip unzip erofs-utils cpio
-          mkdir -p ~/.bin
-          curl -fsSL https://googleapis.com -o ~/.bin/repo
-          chmod a+rx ~/.bin/repo
-          echo "$HOME/.bin" >> $GITHUB_PATH
+          sudo apt-get install -y git python3 curl openssl bc bison flex libssl-dev libelf-dev zip unzip erofs-utils cpio repo
+          repo --version
 
       - name: 3. Repoyu Cek
         uses: actions/checkout@v4
