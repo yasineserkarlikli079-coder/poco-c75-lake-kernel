@@ -16,18 +16,18 @@ jobs:
   build-kernel-and-oc:
     runs-on: ubuntu-22.04
     steps:
-      - name: 1. Disk Alanini Genislet (GKI Derlemesi Icin Sart)
+      - name: 1. Disk Alanini Genislet (80GB+ Bos Alan Ac)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
           sudo apt-get clean
           df -h
 
-      - name: 2. Gerekli Paketleri Kur
+      - name: 2. Gerekli Paketleri ve Google Repo Aracini Kur
         run: |
           sudo apt-get update
           sudo apt-get install -y git python3 curl openssl bc bison flex libssl-dev libelf-dev zip unzip erofs-utils cpio
           mkdir -p ~/.bin
-          curl https://googleapis.com > ~/.bin/repo
+          curl -fsSL https://googleapis.com -o ~/.bin/repo
           chmod a+rx ~/.bin/repo
           echo "$HOME/.bin" >> $GITHUB_PATH
 
@@ -38,12 +38,12 @@ jobs:
         run: |
           git config --global user.name "GitHub Actions"
           git config --global user.email "actions@github.com"
+          git config --global color.ui false
           chmod +x scripts/build.sh tools/*.sh tools/*.py
-          scripts/build.sh sync
+          bash -x scripts/build.sh sync
 
       - name: 5. Imza Zorunlulugunu Gevset ve Cert Build Derle
         run: |
-          # Modifiye GPU .ko modulunun yuklenebilmesi icin SIG_FORCE kapatilir, Google sertifikasi korunur
           sed -i 's/CONFIG_MODULE_SIG_FORCE=y/# CONFIG_MODULE_SIG_FORCE is not set/g' ~/lake-build/common/arch/arm64/configs/gki_defconfig || true
           scripts/build.sh cert
 
@@ -59,7 +59,6 @@ jobs:
           mkdir -p ~/dew-gpu && cd ~/dew-gpu
           git clone --depth=1 -b dew-v-oss https://github.com dew_src
           
-          # GPU surucu dosyalarini bul ve overclock + OPP esitleme + PLL kilidi acma yamasi uygula
           python3 - << 'EOF'
           import os, glob, re
 
@@ -74,11 +73,8 @@ jobs:
                   code = f.read()
               orig = code
 
-              # 1. Stok 823000 / 900000 / 950000 ust frekanslarini hedef frekansa cek (signed ve working tablolari esitlenir)
               code = re.sub(r'\b(823000|850000|900000|950000)\b', max_freq, code)
-              # 2. Vgpu voltaj tavanini guncelle
               code = re.sub(r'\b(82500|85000|86250|87500)\b', max_volt, code)
-              # 3. MFGPLL ust frekans limitini 1200 MHz'e ac (535MHz / 299MHz fallback ve bootloop onleme)
               code = re.sub(r'(freq\s*<=\s*)(900000|950000|1000000)', r'\g<1>1200000', code)
 
               if code != orig:
@@ -93,10 +89,8 @@ jobs:
           cd ~/AnyKernel3
           rm -rf .git README.md
           
-          # Derlenen GKI Image dosyasini kopyala
           cp "$HOME/lake-build/out/dist_cert/Image" ~/AnyKernel3/Image
           
-          # AnyKernel3 yapilandirmasini Redmi 14C (lake/pond) icin ayarla
           cat << 'EOF' > ~/AnyKernel3/anykernel.sh
           properties() { '
           kernel.string=Redmi 14C / POCO C75 GKI 6.6.89 + GPU OC
