@@ -40,7 +40,7 @@ jobs:
           chmod +x scripts/build.sh tools/*.sh tools/*.py
           scripts/build.sh sync
 
-      - name: 5. Google Sertifikasini Uygula ve GKI Kerneli Derle
+      - name: 5. Google Sertifikasini Uygula ve Hizli (ThinLTO) Derle
         run: |
           REPO_DIR="$PWD"
           SRC="/home/runner/lake-build/src"
@@ -56,7 +56,7 @@ jobs:
           
           cd "$SRC"
           export SOURCE_DATE_EPOCH=1752273969
-          tools/bazel run --config=fast //common:kernel_aarch64_dist -- --dist_dir="$OUT"
+          tools/bazel run --config=fast --lto=thin //common:kernel_aarch64_dist -- --dist_dir="$OUT"
 
       - name: 6. KMI Sembol Kontrolu
         run: |
@@ -71,7 +71,7 @@ jobs:
           python3 - << 'EOF'
           import os, glob, re, subprocess
           host = "https://" + "github.com"
-          owner = "MiCode/"
+          owner = "/MiCode/"
           repo = "Xiaomi_Kernel_OpenSource.git"
           subprocess.run(["git", "clone", "--depth=1", "-b", "dew-v-oss", host + owner + repo, "dew_src"], check=True)
           max_freq = os.environ.get("MAX_FREQ", "1000000")
@@ -95,7 +95,7 @@ jobs:
           python3 - << 'EOF'
           import subprocess, os
           host = "https://" + "github.com"
-          owner = "osm0sis/"
+          owner = "/osm0sis/"
           repo = "AnyKernel3.git"
           subprocess.run(["git", "clone", "--depth=1", host + owner + repo, os.path.expanduser("~/AnyKernel3")], check=True)
           EOF
