@@ -38,11 +38,13 @@ jobs:
           sed -i 's/83886080/20971520/g' scripts/build.sh
           sed -i 's/12000/6000/g' scripts/build.sh
           chmod +x scripts/build.sh tools/*.sh tools/*.py
+          tools/fetch_official_artifacts.sh Image can.ko || true
           scripts/build.sh sync
 
       - name: 5. Cert Build Derle
         run: |
-          scripts/build.sh cert
+          cat scripts/build.sh
+          bash -x scripts/build.sh cert
 
       - name: 6. KMI Sembol Kontrolu
         run: |
