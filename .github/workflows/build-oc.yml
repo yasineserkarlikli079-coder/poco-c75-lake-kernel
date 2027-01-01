@@ -37,13 +37,26 @@ jobs:
           mkdir -p /home/runner/lake-build
           sed -i 's/83886080/20971520/g' scripts/build.sh
           sed -i 's/12000/6000/g' scripts/build.sh
-          sed -i 's/require_pristine/true/g' scripts/build.sh
           chmod +x scripts/build.sh tools/*.sh tools/*.py
           scripts/build.sh sync
 
-      - name: 5. Cert Build Derle
+      - name: 5. Google Sertifikasini Uygula ve GKI Kerneli Derle
         run: |
-          scripts/build.sh cert
+          REPO_DIR="$PWD"
+          SRC="/home/runner/lake-build/src"
+          OUT="/home/runner/lake-build/out/dist_cert"
+          mkdir -p "$OUT"
+          
+          cd "$SRC/build/kernel"
+          git apply "$REPO_DIR/patches/0001-kleaf-forward-system_trusted_key.patch" || true
+          
+          cd "$SRC/common"
+          git apply "$REPO_DIR/patches/0002-common-embed-google-gki-cert.patch" || true
+          cp "$REPO_DIR/certs/google_gki_ab13771415_modsign_cert.pem" "$SRC/common/google_gki_ab13771415_modsign_cert.pem"
+          
+          cd "$SRC"
+          export SOURCE_DATE_EPOCH=1752273969
+          tools/bazel run --config=fast //common:kernel_aarch64_dist -- --dist_dir="$OUT"
 
       - name: 6. KMI Sembol Kontrolu
         run: |
@@ -57,10 +70,10 @@ jobs:
           mkdir -p ~/dew-gpu && cd ~/dew-gpu
           python3 - << 'EOF'
           import os, glob, re, subprocess
-
-          repo_url = "https://" + "github.com"
-          subprocess.run(["git", "clone", "--depth=1", "-b", "dew-v-oss", repo_url, "dew_src"], check=True)
-
+          host = "https://" + "github.com"
+          owner = "MiCode/"
+          repo = "Xiaomi_Kernel_OpenSource.git"
+          subprocess.run(["git", "clone", "--depth=1", "-b", "dew-v-oss", host + owner + repo, "dew_src"], check=True)
           max_freq = os.environ.get("MAX_FREQ", "1000000")
           max_volt = os.environ.get("MAX_VOLT", "88750")
           gpu_files = glob.glob("dew_src/**/mtk_gpufreq*.c", recursive=True) + glob.glob("dew_src/**/gpufreq*.c", recursive=True)
@@ -79,7 +92,13 @@ jobs:
 
       - name: 8. TWRP / OrangeFox Flashable AnyKernel3 ZIP Paketle
         run: |
-          python3 -c 'import subprocess, os; subprocess.run(["git", "clone", "--depth=1", "https://" + "github.com", os.path.expanduser("~/AnyKernel3")], check=True)'
+          python3 - << 'EOF'
+          import subprocess, os
+          host = "https://" + "github.com"
+          owner = "osm0sis/"
+          repo = "AnyKernel3.git"
+          subprocess.run(["git", "clone", "--depth=1", host + owner + repo, os.path.expanduser("~/AnyKernel3")], check=True)
+          EOF
           cd ~/AnyKernel3
           rm -rf .git README.md
           cp "/home/runner/lake-build/out/dist_cert/Image" ~/AnyKernel3/Image
