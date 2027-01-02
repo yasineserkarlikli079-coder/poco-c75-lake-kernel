@@ -98,28 +98,34 @@ jobs:
               list(ex.map(clone_proj, enumerate(projects, 1)))
           PYEOF
 
-      - name: 6. Wi-Fi Sertifika Yamalari & Fragment Ayarlarini Hazirla
+      - name: 6. Wi-Fi Sertifika Yamalari & Bazel Fragment Etiketini Hazirla
         run: |
           REPO_DIR="$PWD"
           BUILD_DIR="$HOME/lake-build"
 
+          # Wi-Fi sertifika yamalarini dogru dizinlere (build/kernel ve common) uygula
           if [ -d "$REPO_DIR/patches" ]; then
             for p in "$REPO_DIR/patches"/*.patch; do
               [ -f "$p" ] || continue
               echo "Yama uygulaniyor: $p"
-              git -C "$BUILD_DIR/common" apply "$p" 2>/dev/null || \
-              git -C "$BUILD_DIR/build/kernel" apply "$p" 2>/dev/null || \
-              patch -d "$BUILD_DIR" -p1 < "$p" 2>/dev/null || true
+              if grep -q "kleaf/common_kernels.bzl" "$p"; then
+                git -C "$BUILD_DIR/build/kernel" apply "$p" && echo "-> build/kernel uzerine uygulandi"
+              elif grep -q "BUILD.bazel" "$p"; then
+                git -C "$BUILD_DIR/common" apply "$p" && echo "-> common uzerine uygulandi"
+              else
+                git -C "$BUILD_DIR/common" apply "$p" 2>/dev/null || git -C "$BUILD_DIR/build/kernel" apply "$p" 2>/dev/null || true
+              fi
             done
           fi
 
+          # Sertifika dosyalarini kopyala
           if [ -d "$REPO_DIR/certs" ]; then
             mkdir -p "$BUILD_DIR/common/certs"
             cp -rf "$REPO_DIR/certs"/* "$BUILD_DIR/common/certs/" 2>/dev/null || true
           fi
 
-          # Kleaf savedefconfig hatasini onlemek icin ayarlari ayri fragment dosyasina yaz
-          cat << 'EOF' > "$BUILD_DIR/custom_fast.fragment"
+          # Bazel'in label olarak tanimasi icin fragment dosyasini common/ icine koy
+          cat << 'EOF' > "$BUILD_DIR/common/custom_fast.fragment"
           CONFIG_ZRAM_DEF_COMP_LZ4=y
           CONFIG_CRYPTO_LZ4HC=y
           CONFIG_MQ_IOSCHED_DEADLINE=y
@@ -132,13 +138,15 @@ jobs:
           # CONFIG_CFG80211_DEFAULT_PS is not set
           EOF
 
-      - name: 7. Kleaf ile GKI 6.6.89 Kerneli Derle (Fragment ile Hatasiz)
+      - name: 7. Kleaf ile Wi-Fi Sertifikali GKI 6.6.89 Kerneli Derle
         env:
           KBUILD_BUILD_USER: "⚡⚡ First Custom"
           KBUILD_BUILD_HOST: "fast kernel"
         run: |
           cd "$HOME/lake-build"
-          tools/bazel run --defconfig_fragment="$HOME/lake-build/custom_fast.fragment" //common:kernel_aarch64_dist -- --dist_dir="$HOME/lake-build/dist_out"
+          tools/bazel run \
+            --defconfig_fragment=//common:custom_fast.fragment \
+            //common:kernel_aarch64_dist -- --dist_dir="$HOME/lake-build/dist_out"
 
       - name: 8. mmcblk0p26 Icin Direkt Flashlanabilir Zip Paketle
         run: |
