@@ -16,10 +16,10 @@ jobs:
       - name: 2. Depoyu Cek
         uses: actions/checkout@v4
 
-      - name: 3. Gerekli Paketleri ve Repo Aracini Kur
+      - name: 3. Gerekli Paketleri Kur
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential curl flex git libelf-dev libssl-dev python3 zip unzip cpio openssl rsync repo
+          sudo apt-get install -y bc bison build-essential curl flex git libelf-dev libssl-dev python3 zip unzip cpio openssl rsync
 
       - name: 4. Git Kimligini Ayarla
         run: |
@@ -27,25 +27,75 @@ jobs:
           git config --global user.email "builder@localhost"
           git config --global color.ui false
 
-      - name: 5. AOSP GKI 6.6.89 Kaynagini Dogrudan Manifest ile Cek
+      - name: 5. AOSP GKI 6.6.89 Kaynaklarini Manifest XML'den Dogrudan Cek
         run: |
           REPO_DIR="$PWD"
           MANIFEST_XML=$(find "$REPO_DIR/manifests" -name "*.xml" | head -n 1)
-          echo "Bulunan Manifest: $MANIFEST_XML"
+          echo "Kullanilan Manifest: $MANIFEST_XML"
 
-          mkdir -p "$HOME/lake-build/.repo/manifests"
-          cp "$MANIFEST_XML" "$HOME/lake-build/.repo/manifests/default.xml"
+          mkdir -p "$HOME/lake-build"
+          python3 - "$MANIFEST_XML" "$HOME/lake-build" << 'PYEOF'
+          import sys, os, subprocess, xml.etree.ElementTree as ET
+          from concurrent.futures import ThreadPoolExecutor
 
-          cd "$HOME/lake-build"
-          repo init -u https://googlesource.com -m default.xml --depth=1
-          repo sync -c -j$(nproc) --no-tags --no-clone-bundle
+          manifest_path, build_dir = sys.argv[1], sys.argv[2]
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+
+          remotes = {}
+          default_remote = None
+          default_rev = "main"
+
+          for r in root.findall("remote"):
+              fetch = r.attrib.get("fetch", "")
+              if fetch.startswith(".."):
+                  fetch = "https://googlesource.com"
+              elif not fetch.startswith("http"):
+                  fetch = "https://googlesource.com" + fetch.lstrip("/")
+              remotes[r.attrib["name"]] = fetch.rstrip("/") + "/"
+
+          d = root.find("default")
+          if d is not None:
+              default_remote = d.attrib.get("remote")
+              default_rev = d.attrib.get("revision", "main")
+
+          projects = root.findall("project")
+          print(f"Toplam {len(projects)} proje klonlaniyor...")
+
+          def clone_proj(p):
+              name = p.attrib["name"]
+              path = os.path.join(build_dir, p.attrib.get("path", name))
+              rem = p.attrib.get("remote", default_remote)
+              rev = p.attrib.get("revision", default_rev)
+              url = remotes.get(rem, "https://googlesource.com") + name
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              cmd = ["git", "clone", "--depth=1", url, path]
+              subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.run(["git", "-C", path, "fetch", "--depth=1", "origin", rev], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.run(["git", "-C", path, "checkout", "FETCH_HEAD"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              for cp in p.findall("copyfile"):
+                  src = os.path.join(path, cp.attrib["src"])
+                  dst = os.path.join(build_dir, cp.attrib["dest"])
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  subprocess.run(["cp", "-f", src, dst], check=True)
+              for lf in p.findall("linkfile"):
+                  src = os.path.join(path, lf.attrib["src"])
+                  dst = os.path.join(build_dir, lf.attrib["dest"])
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  if os.path.lexists(dst):
+                      os.remove(dst)
+                  os.symlink(src, dst)
+              print(f"Tamam: {p.attrib.get('path', name)}")
+
+          with ThreadPoolExecutor(max_workers=8) as ex:
+              list(ex.map(clone_proj, projects))
+          PYEOF
 
       - name: 6. Wi-Fi Sertifika Yamalari + Hiz, 6GB LPDDR4X & 128GB Ayarlarini Uygula
         run: |
           REPO_DIR="$PWD"
           BUILD_DIR="$HOME/lake-build"
 
-          # Depodaki Kleaf/Wi-Fi sertifika yamalarini common ve kleaf dizinlerine uygula
           if [ -d "$REPO_DIR/patches" ]; then
             for p in "$REPO_DIR/patches"/*.patch; do
               [ -f "$p" ] || continue
@@ -56,13 +106,11 @@ jobs:
             done
           fi
 
-          # Sertifikalari kopyala
           if [ -d "$REPO_DIR/certs" ]; then
             mkdir -p "$BUILD_DIR/common/certs"
             cp -rf "$REPO_DIR/certs"/* "$BUILD_DIR/common/certs/" 2>/dev/null || true
           fi
 
-          # Hiz, 6GB LPDDR4X & 128GB Depolama + Wi-Fi PS Kapali ayarlarini gki_defconfig icine ekle
           GKI_CFG="$BUILD_DIR/common/arch/arm64/configs/gki_defconfig"
           cat << 'EOF' >> "$GKI_CFG"
 
