@@ -1,19 +1,19 @@
-name: Build Redmi 14C GKI Kernel + GPU OC
+name: Build Full DIV2 Kernel + DIV2 vendor_dlkm (Fast LTO-None)
 
 on:
   workflow_dispatch:
     inputs:
       gpu_max_khz:
-        description: 'Maksimum GPU Frekansi (KHz)'
+        description: 'Maksimum GPU Frekansi (KHz - Orn: 950000 = 950MHz, 1000000 = 1000MHz)'
         required: true
-        default: '1000000'
+        default: '950000'
       gpu_max_volt:
-        description: 'Maksimum Vgpu Voltaji (uV*100)'
+        description: 'Maksimum Vgpu Voltaji (uV*100 - Orn: 90000 = 0.90V)'
         required: true
-        default: '88750'
+        default: '90000'
 
 jobs:
-  build-kernel-and-oc:
+  build-all-div2:
     runs-on: ubuntu-22.04
     steps:
       - name: 1. Disk Alanini Genislet
@@ -21,12 +21,12 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
           sudo apt-get clean
 
-      - name: 2. Paketleri Kur
+      - name: 2. Gerekli Paketleri Kur
         run: |
           sudo apt-get update
           sudo apt-get install -y git python3 curl openssl bc bison flex libssl-dev libelf-dev zip unzip erofs-utils cpio repo
 
-      - name: 3. Repoyu Cek
+      - name: 3. Repoyu Cek (stok_vendor_dlkm.img Dahil)
         uses: actions/checkout@v4
 
       - name: 4. GKI 6.6.89 Kaynak Kodunu Senkronize Et
@@ -40,7 +40,7 @@ jobs:
           chmod +x scripts/build.sh tools/*.sh tools/*.py
           scripts/build.sh sync
 
-      - name: 5. Google Sertifikasini Uygula ve Hizli (ThinLTO) Derle
+      - name: 5. Google Sertifikasini Uygula ve Hizli (LTO-None) Derle
         run: |
           REPO_DIR="$PWD"
           SRC="/home/runner/lake-build/src"
@@ -56,55 +56,224 @@ jobs:
           
           cd "$SRC"
           export SOURCE_DATE_EPOCH=1752273969
-          tools/bazel run --config=fast --lto=thin //common:kernel_aarch64_dist -- --dist_dir="$OUT"
+          tools/bazel run --config=fast --lto=none //common:kernel_aarch64_dist -- --dist_dir="$OUT"
 
       - name: 6. KMI Sembol Kontrolu
         run: |
           tools/gate_kmi_crc.sh "/home/runner/lake-build/out/dist_cert/vmlinux.symvers"
 
-      - name: 7. Redmi 15C (dew-v-oss) GPU Surucusunu Cek ve Overclock Uygula
+      - name: 7. DIV2 (POSDIV=1) + Ozel Voltaj GPU Kontrol Modulunu Derle
         env:
           MAX_FREQ: ${{ github.event.inputs.gpu_max_khz }}
           MAX_VOLT: ${{ github.event.inputs.gpu_max_volt }}
         run: |
-          mkdir -p ~/dew-gpu && cd ~/dew-gpu
-          python3 - << 'EOF'
-          import os, glob, re, subprocess
-          host = "https://" + "github.com"
-          owner = "/MiCode/"
-          repo = "Xiaomi_Kernel_OpenSource.git"
-          subprocess.run(["git", "clone", "--depth=1", "-b", "dew-v-oss", host + owner + repo, "dew_src"], check=True)
-          max_freq = os.environ.get("MAX_FREQ", "1000000")
-          max_volt = os.environ.get("MAX_VOLT", "88750")
-          gpu_files = glob.glob("dew_src/**/mtk_gpufreq*.c", recursive=True) + glob.glob("dew_src/**/gpufreq*.c", recursive=True)
-          for fpath in gpu_files:
-              with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                  code = f.read()
-              orig = code
-              code = re.sub(r'\b(823000|850000|900000|950000)\b', max_freq, code)
-              code = re.sub(r'\b(82500|85000|86250|87500)\b', max_volt, code)
-              code = re.sub(r'(freq\s*<=\s*)(900000|950000|1000000)', r'\g<1>1200000', code)
-              if code != orig:
-                  with open(fpath, "w", encoding="utf-8") as f:
-                      f.write(code)
-                  print(f"Yamalandi: {fpath}")
+          mkdir -p ~/div2_mod && cd ~/div2_mod
+          
+          cat << EOF > mtk_mfgpll_div2.c
+          #include <linux/module.h>
+          #include <linux/kernel.h>
+          #include <linux/init.h>
+          #include <linux/io.h>
+          #include <linux/delay.h>
+          #include <linux/kthread.h>
+          #include <linux/proc_fs.h>
+          #include <linux/seq_file.h>
+          #include <linux/regulator/consumer.h>
+
+          #define APMIXEDSYS_BASE 0x1000C000
+          #define MFGPLL_CON1     0x0244
+          #define TARGET_FREQ_KHZ ${MAX_FREQ}
+          #define TARGET_VOLT_UV  (${MAX_VOLT} * 10)
+
+          static void __iomem *apmixed_base;
+          static struct task_struct *pll_guard_task;
+          static struct regulator *vgpu_reg;
+
+          static void apply_div2_pll(unsigned int freq_khz)
+          {
+              u32 dds, con1;
+              if (!apmixed_base)
+                  return;
+
+              dds = (((freq_khz / 1000) * 2) * 16384) / 26;
+              con1 = readl(apmixed_base + MFGPLL_CON1);
+
+              con1 &= ~(0x7U << 24);
+              con1 |= (0x1U << 24);
+
+              con1 &= ~0x003FFFFFU;
+              con1 |= (dds & 0x003FFFFFU);
+              con1 |= (1U << 31);
+
+              writel(con1, apmixed_base + MFGPLL_CON1);
+          }
+
+          static int pll_guard_fn(void *data)
+          {
+              while (!kthread_should_stop()) {
+                  u32 con1 = readl(apmixed_base + MFGPLL_CON1);
+                  u32 posdiv = (con1 >> 24) & 0x7;
+                  if (posdiv == 0x2) {
+                      u32 cur_dds = con1 & 0x003FFFFF;
+                      if (cur_dds >= 0x210000) {
+                          if (vgpu_reg && !IS_ERR(vgpu_reg))
+                              regulator_set_voltage(vgpu_reg, TARGET_VOLT_UV, 920000);
+                          apply_div2_pll(TARGET_FREQ_KHZ);
+                      }
+                  }
+                  msleep(4);
+              }
+              return 0;
+          }
+
+          static int div2_status_show(struct seq_file *m, void *v)
+          {
+              u32 con1 = apmixed_base ? readl(apmixed_base + MFGPLL_CON1) : 0;
+              seq_printf(m, "MFGPLL DIV2 Mode Active\n");
+              seq_printf(m, "Target Freq: %u KHz (VCO: %u MHz)\n", TARGET_FREQ_KHZ, (TARGET_FREQ_KHZ / 1000) * 2);
+              seq_printf(m, "Target Volt: %u uV\n", TARGET_VOLT_UV);
+              seq_printf(m, "MFGPLL_CON1: 0x%08x (POSDIV=%u)\n", con1, (con1 >> 24) & 0x7);
+              return 0;
+          }
+
+          static int div2_status_open(struct inode *inode, struct file *file)
+          {
+              return single_open(file, div2_status_show, NULL);
+          }
+
+          static const struct proc_ops div2_proc_ops = {
+              .proc_open = div2_status_open,
+              .proc_read = seq_read,
+              .proc_lseek = seq_lseek,
+              .proc_release = single_release,
+          };
+
+          static int __init mtk_mfgpll_div2_init(void)
+          {
+              apmixed_base = ioremap(APMIXEDSYS_BASE, 0x1000);
+              if (!apmixed_base)
+                  return -ENOMEM;
+
+              vgpu_reg = regulator_get_optional(NULL, "vgpu");
+              if (!IS_ERR(vgpu_reg))
+                  regulator_set_voltage(vgpu_reg, TARGET_VOLT_UV, 920000);
+
+              proc_create("mfgpll_div2_status", 0444, NULL, &div2_proc_ops);
+              pll_guard_task = kthread_run(pll_guard_fn, NULL, "mfgpll_div2_guard");
+              pr_info("mtk_mfgpll_div2: DIV2 (%u KHz, %u uV) aktif edildi\n", TARGET_FREQ_KHZ, TARGET_VOLT_UV);
+              return 0;
+          }
+
+          static void __exit mtk_mfgpll_div2_exit(void)
+          {
+              if (pll_guard_task)
+                  kthread_stop(pll_guard_task);
+              remove_proc_entry("mfgpll_div2_status", NULL);
+              if (vgpu_reg && !IS_ERR(vgpu_reg))
+                  regulator_put(vgpu_reg);
+              if (apmixed_base)
+                  iounmap(apmixed_base);
+          }
+
+          module_init(mtk_mfgpll_div2_init);
+          module_exit(mtk_mfgpll_div2_exit);
+          MODULE_LICENSE("GPL");
+          MODULE_DESCRIPTION("MT6768/MT6769 MFGPLL DIV2 Custom Freq & Volt Helper");
           EOF
 
-      - name: 8. TWRP / OrangeFox Flashable AnyKernel3 ZIP Paketle
+          cat << 'EOF' > Makefile
+          obj-m += mtk_mfgpll_div2.o
+          EOF
+
+          SRC="/home/runner/lake-build/src"
+          cd "$SRC/common"
+          ./scripts/kconfig/merge_config.sh -m arch/arm64/configs/gki_defconfig
+          make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig modules_prepare
+          make -j$(nproc) -C "$SRC/common" M="$HOME/div2_mod" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules
+
+      - name: 8. Repodaki stok_vendor_dlkm.img Dosyasini DIV2 + Ozel Frekans Yamala
+        env:
+          MAX_FREQ: ${{ github.event.inputs.gpu_max_khz }}
+          MAX_VOLT: ${{ github.event.inputs.gpu_max_volt }}
+        run: |
+          mkdir -p ~/output
+          if [ -f "stok_vendor_dlkm.img" ]; then
+            mkdir -p ~/vdlkm_work/extracted ~/output/patched_ko
+            fsck.erofs --extract="$HOME/vdlkm_work/extracted" stok_vendor_dlkm.img
+
+            python3 - << 'EOF'
+          import os, glob, struct, shutil
+
+          target_khz = int(os.environ["MAX_FREQ"])
+          target_volt = int(os.environ["MAX_VOLT"])
+          target_bytes = struct.pack("<I", target_khz)
+          volt_bytes = struct.pack("<I", target_volt)
+
+          old_freqs = [823000, 850000, 900000]
+          old_volts = [82500, 85000, 86250, 87500, 88750]
+
+          ko_files = glob.glob(os.path.expanduser("~/vdlkm_work/extracted/**/*gpu*.ko"), recursive=True) + \
+                     glob.glob(os.path.expanduser("~/vdlkm_work/extracted/**/*ged*.ko"), recursive=True)
+
+          for ko in set(ko_files):
+              with open(ko, "rb") as f:
+                  data = bytearray(f.read())
+              orig_len = len(data)
+              patched = False
+
+              for of in old_freqs:
+                  ob = struct.pack("<I", of)
+                  if ob in data:
+                      data = data.replace(ob, target_bytes)
+                      patched = True
+
+              for ov in old_volts:
+                  vb = struct.pack("<I", ov)
+                  if vb in data:
+                      data = data.replace(vb, volt_bytes)
+                      patched = True
+
+              for i in range(0, len(data) - 8, 4):
+                  w1, w2 = struct.unpack_from("<II", data, i)
+                  if ((w1 >> 5) & 0xFFFF) == 0xBBA0 and ((w2 >> 5) & 0xFFFF) == 0x000D:
+                      w1_new = (w1 & ~(0xFFFF << 5)) | (0xC8E0 << 5)
+                      w2_new = (w2 & ~(0xFFFF << 5)) | (0x0010 << 5)
+                      struct.pack_into("<II", data, i, w1_new, w2_new)
+                      patched = True
+
+              if patched and len(data) == orig_len:
+                  with open(ko, "wb") as f:
+                      f.write(data)
+                  shutil.copy2(ko, os.path.expanduser("~/output/patched_ko/"))
+                  print(f"Yamalandi: {os.path.basename(ko)} -> {target_khz} KHz @ {target_volt}")
+          EOF
+
+            cat << 'EOF' > ~/vdlkm_work/file_contexts
+          /                   u:object_r:vendor_file:s0
+          /vendor_dlkm(/.*)?  u:object_r:vendor_file:s0
+          EOF
+
+            mkfs.erofs -zlz4hc --file-contexts="$HOME/vdlkm_work/file_contexts" --mount-point=/vendor_dlkm "$HOME/output/vendor_dlkm_div2_${MAX_FREQ}KHz.img" "$HOME/vdlkm_work/extracted"
+          fi
+
+      - name: 9. AnyKernel3 Kernel ZIP ve Hepsi Bir Arada KernelSU Modulu Paketle
+        env:
+          MAX_FREQ: ${{ github.event.inputs.gpu_max_khz }}
+          MAX_VOLT: ${{ github.event.inputs.gpu_max_volt }}
         run: |
           python3 - << 'EOF'
           import subprocess, os
-          host = "https://" + "github.com"
-          owner = "/osm0sis/"
-          repo = "AnyKernel3.git"
-          subprocess.run(["git", "clone", "--depth=1", host + owner + repo, os.path.expanduser("~/AnyKernel3")], check=True)
+          h = "https://" + "github.com"
+          o = "/osm0sis/"
+          r = "AnyKernel3.git"
+          subprocess.run(["git", "clone", "--depth=1", h + o + r, os.path.expanduser("~/AnyKernel3")], check=True)
           EOF
           cd ~/AnyKernel3
           rm -rf .git README.md
           cp "/home/runner/lake-build/out/dist_cert/Image" ~/AnyKernel3/Image
           cat << 'EOF' > ~/AnyKernel3/anykernel.sh
           properties() { '
-          kernel.string=Redmi 14C / POCO C75 GKI 6.6.89 + GPU OC
+          kernel.string=Redmi 14C / POCO C75 GKI 6.6.89 + DIV2 GPU OC
           do.devicecheck=0
           do.modules=0
           do.systemless=0
@@ -119,14 +288,34 @@ jobs:
           dump_boot;
           write_boot;
           EOF
-          mkdir -p ~/output
-          zip -r9 ~/output/Redmi14C-Lake-GKI-OC-${{ github.event.inputs.gpu_max_khz }}KHz.zip *
+          zip -r9 ~/output/Redmi14C-Kernel-DIV2-${MAX_FREQ}KHz.zip *
 
-      - name: 9. Flashable ZIP Yukle
+          mkdir -p ~/ksu_all/vendor_dlkm/lib/modules
+          cp ~/div2_mod/mtk_mfgpll_div2.ko ~/ksu_all/
+          cp ~/output/patched_ko/*.ko ~/ksu_all/vendor_dlkm/lib/modules/ 2>/dev/null || true
+
+          cat << EOF > ~/ksu_all/module.prop
+          id=redmi14c_div2_full_oc
+          name=Redmi 14C Full DIV2 GPU Overclock (${MAX_FREQ} KHz @ ${MAX_VOLT})
+          version=v1.0
+          versionCode=1
+          author=CustomBuild
+          description=DIV2 MFGPLL Hardware Switch + Patched vendor_dlkm Modules (${MAX_FREQ} KHz)
+          EOF
+
+          cat << 'EOF' > ~/ksu_all/service.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          sleep 10
+          insmod "$MODDIR/mtk_mfgpll_div2.ko"
+          EOF
+          chmod 0755 ~/ksu_all/service.sh
+
+          cd ~/ksu_all
+          zip -r9 ~/output/KSU-Full-DIV2-GPU-OC-${MAX_FREQ}KHz.zip *
+
+      - name: 10. Tum Ciktilarini Artifacts Olarak Yukle
         uses: actions/upload-artifact@v4
         with:
-          name: Redmi14C-OC-Kernel-Package
-          path: |
-            ~/output/*.zip
-            /home/runner/lake-build/out/dist_cert/Image
-            /home/runner/lake-build/out/dist_cert/vmlinux.symvers
+          name: Redmi14C-Full-DIV2-OC-Suite
+          path: ~/output/*
