@@ -117,8 +117,10 @@ jobs:
             done
           fi
 
+          # Sertifika dosyalarini HEM common/ kok dizinine HEM common/certs/ icine kopyala
           if [ -d "$REPO_DIR/certs" ]; then
             mkdir -p "$BUILD_DIR/common/certs"
+            cp -rf "$REPO_DIR/certs"/* "$BUILD_DIR/common/" 2>/dev/null || true
             cp -rf "$REPO_DIR/certs"/* "$BUILD_DIR/common/certs/" 2>/dev/null || true
           fi
 
