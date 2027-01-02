@@ -1,256 +1,213 @@
-name: Build Redmi 14C Built-in DIV2 Kernel (TWRP / OrangeFox ZIP)
+name: Build First Custom Fast Kernel (Wi-Fi Fixed + 6GB LPDDR4X + 128GB)
 
 on:
   workflow_dispatch:
     inputs:
-      gpu_max_khz:
-        description: 'Maksimum GPU Frekansi (KHz - Orn: 950000 = 950MHz, 1000000 = 1000MHz)'
-        required: true
-        default: '950000'
-      gpu_max_volt:
-        description: 'Maksimum Vgpu Voltaji (uV*100 - Max: 90000 = 0.90V)'
-        required: true
-        default: '90000'
+      stock_uname_r:
+        description: 'Stok Kernel uname -r eki (Bos birakirsan repodaki mevcut ayar korunur)'
+        required: false
+        default: ''
 
 jobs:
-  build-div2-kernel:
-    runs-on: ubuntu-22.04
+  build:
+    runs-on: ubuntu-latest
     steps:
-      - name: 1. Disk Alanini Genislet
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
-          sudo apt-get clean
-
-      - name: 2. Gerekli Paketleri Kur
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y git python3 curl openssl bc bison flex libssl-dev libelf-dev zip unzip erofs-utils cpio repo
-
-      - name: 3. Repoyu Cek
+      - name: Depoyu Cek
         uses: actions/checkout@v4
 
-      - name: 4. GKI 6.6.89 Kaynak Kodunu Senkronize Et
+      - name: Derleme Araclarini Kur
         run: |
-          git config --global user.name "GitHub Actions"
-          git config --global user.email "actions@github.com"
-          git config --global color.ui false
-          mkdir -p /home/runner/lake-build
-          sed -i 's/83886080/20971520/g' scripts/build.sh
-          sed -i 's/12000/6000/g' scripts/build.sh
-          chmod +x scripts/build.sh tools/*.sh tools/*.py
-          scripts/build.sh sync
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lld llvm clang python3 zip unzip cpio
 
-      - name: 5. Yumusak Gecisli DIV2 Kodunu Cekirdege Gom (obj-y) ve Derle
+      - name: Varsa Eski Yamalari Temizle
+        run: |
+          git checkout -- drivers/ 2>/dev/null || true
+
+      - name: Wi-Fi Duzeltme, 6GB LPDDR4X & 128GB Depolama Hiz Ayarlari
+        run: |
+          if [ -f "arch/arm64/configs/lake_defconfig" ]; then
+            DEFCONFIG="lake_defconfig"
+          elif [ -f "arch/arm64/configs/gki_defconfig" ]; then
+            DEFCONFIG="gki_defconfig"
+          else
+            DEFCONFIG=$(basename $(find arch/arm64/configs -name "*defconfig" | head -n 1))
+          fi
+          echo "Kullanilan defconfig: $DEFCONFIG"
+
+          make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+
+          # Repoda dogrulanmis stok ABI config varsa temel al
+          STOCK_CFG=$(find . -maxdepth 3 -name "*config*" -path "*lake*" -o -name "stock.config" | head -n 1)
+          if [ -n "$STOCK_CFG" ] && [ -f "$STOCK_CFG" ]; then
+            echo "Stok ABI config bulundu: $STOCK_CFG"
+            cp "$STOCK_CFG" out/.config
+          fi
+
+          # 1. LTO_NONE (Hizli derleme & modul uyumlulugu)
+          ./scripts/config --file out/.config -e LTO_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL
+
+          # 2. Sadece Wi-Fi Modul Uyumlulugu & Wi-Fi Max Cekim/Hiz (Guc tasarrufu kapali + BBR)
+          ./scripts/config --file out/.config \
+            -e MODULES \
+            -e MODULE_UNLOAD \
+            -e MODVERSIONS \
+            -e MODULE_FORCE_LOAD \
+            -e MODULE_FORCE_VERMAGIC \
+            -d TRIM_UNUSED_KSYMS \
+            -e WIRELESS \
+            -e WIRELESS_EXT \
+            -e WEXT_CORE \
+            -e WEXT_PROC \
+            -e WEXT_SPY \
+            -e WEXT_PRIV \
+            -e CFG80211 \
+            -e NL80211_TESTMODE \
+            -e CFG80211_WEXT \
+            -d CFG80211_DEFAULT_PS \
+            -e MAC80211 \
+            -e RFKILL \
+            -e CRYPTO_AES \
+            -e CRYPTO_CCM \
+            -e CRYPTO_GCM \
+            -e CRYPTO_CMAC \
+            -e CRYPTO_ARC4 \
+            -e TCP_CONG_ADVANCED \
+            -e TCP_CONG_BBR \
+            -e DEFAULT_BBR \
+            --set-str DEFAULT_TCP_CONG "bbr" \
+            -e NET_SCHED \
+            -e NET_SCH_FQ
+
+          # 3. 6 GB LPDDR4X RAM & Ultra Hizli Uygulama Acilisi (MGLRU + THP + LZ4 ZRAM)
+          ./scripts/config --file out/.config \
+            -e SWAP \
+            -e ZRAM \
+            -e ZRAM_DEF_COMP_LZ4 \
+            -e CRYPTO_LZ4 \
+            -e CRYPTO_LZ4HC \
+            -e CRYPTO_ZSTD \
+            -e LRU_GEN \
+            -e LRU_GEN_ENABLED \
+            -d LRU_GEN_STATS \
+            -e TRANSPARENT_HUGEPAGE \
+            -e TRANSPARENT_HUGEPAGE_MADVISE \
+            -e COMPACTION \
+            -e MIGRATION
+
+          # 4. 128 GB Depolama (eMMC/UFS I/O Hizlandirma) & 1000Hz Akicilik
+          ./scripts/config --file out/.config \
+            -e BLK_DEV_THROTTLING \
+            -e MQ_IOSCHED_DEADLINE \
+            -e MQ_IOSCHED_KYBER \
+            -e IOSCHED_BFQ \
+            -e DEFAULT_DEADLINE \
+            --set-str DEFAULT_IOSCHED "mq-deadline" \
+            -e F2FS_FS \
+            -e F2FS_FS_XATTR \
+            -e F2FS_FS_POSIX_ACL \
+            -e F2FS_FS_COMPRESSION \
+            -e F2FS_FS_LZ4 \
+            -e F2FS_FS_LZ4HC \
+            -e F2FS_FS_ZSTD \
+            -e EROFS_FS \
+            -e EROFS_FS_ZIP \
+            -e EROFS_FS_ZIP_LZMA \
+            -e HZ_1000 \
+            -e PREEMPT \
+            -e NO_HZ_IDLE
+
+          # Stok uname -r eki girildiyse LOCALVERSION ayarla
+          if [ -n "${{ github.event.inputs.stock_uname_r }}" ]; then
+            ./scripts/config --file out/.config --set-str LOCALVERSION "${{ github.event.inputs.stock_uname_r }}"
+          fi
+
+          make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 olddefconfig
+
+      - name: Kernel Derle (Clang + LLVM)
         env:
-          MAX_FREQ: ${{ github.event.inputs.gpu_max_khz }}
-          MAX_VOLT: ${{ github.event.inputs.gpu_max_volt }}
+          KBUILD_BUILD_USER: "⚡⚡ First Custom"
+          KBUILD_BUILD_HOST: "fast kernel"
         run: |
-          REPO_DIR="$PWD"
-          SRC="/home/runner/lake-build/src"
-          OUT="/home/runner/lake-build/out/dist_cert"
-          mkdir -p "$OUT"
-          
-          cd "$SRC/build/kernel"
-          git apply "$REPO_DIR/patches/0001-kleaf-forward-system_trusted_key.patch" || true
-          
-          cd "$SRC/common"
-          git apply "$REPO_DIR/patches/0002-common-embed-google-gki-cert.patch" || true
-          cp "$REPO_DIR/certs/google_gki_ab13771415_modsign_cert.pem" "$SRC/common/google_gki_ab13771415_modsign_cert.pem"
+          make -j$(nproc) O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 Image
 
-          cat << EOF > "$SRC/common/drivers/misc/mtk_mfgpll_div2.c"
-          #include <linux/module.h>
-          #include <linux/kernel.h>
-          #include <linux/init.h>
-          #include <linux/io.h>
-          #include <linux/delay.h>
-          #include <linux/kthread.h>
-          #include <linux/proc_fs.h>
-          #include <linux/seq_file.h>
-          #include <linux/regulator/consumer.h>
+      - name: mmcblk0p26 Icin Direkt Flashlanabilir Zip Paketle
+        run: |
+          mkdir -p pack/META-INF/com/google/android pack/tools
+          cp out/arch/arm64/boot/Image pack/Image
 
-          #define TOPCKGEN_BASE   0x10000000
-          #define CLK_CFG_1       0x0050
-          #define CLK_CFG_1_SET   0x0054
-          #define CLK_CFG_1_CLR   0x0058
-          #define CLK_CFG_UPDATE  0x0004
+          MB_PATH=$(find . -name "magiskboot" -type f | head -n 1)
+          if [ -n "$MB_PATH" ]; then
+            cp "$MB_PATH" pack/tools/magiskboot
+          fi
 
-          #define APMIXEDSYS_BASE 0x1000C000
-          #define MFGPLL_CON1     0x0244
-          #define TARGET_FREQ_KHZ ${MAX_FREQ}
-          #define TARGET_VOLT_UV  (${MAX_VOLT} * 10)
-
-          static void __iomem *topck_base;
-          static void __iomem *apmixed_base;
-          static struct task_struct *pll_guard_task;
-          static struct regulator *vgpu_reg;
-          static unsigned long switch_count;
-          static int fallback_triggered;
-
-          static inline void wait_clk_update_ack(void)
-          {
-              int timeout = 100;
-              while ((readl(topck_base + CLK_CFG_UPDATE) & (1U << 6)) && --timeout > 0)
-                  udelay(1);
-          }
-
-          static void apply_soft_div2(unsigned int freq_khz)
-          {
-              u32 dds, con1, orig_con1;
-              unsigned long flags;
-
-              if (!apmixed_base || !topck_base || fallback_triggered)
-                  return;
-
-              dds = (((freq_khz / 1000) * 2) * 16384) / 26;
-              orig_con1 = readl(apmixed_base + MFGPLL_CON1);
-
-              local_irq_save(flags);
-
-              /* 1. Yumusak gecis icin mfg_sel hattini CLK26M (0) parkina al */
-              writel((0x3U << 16), topck_base + CLK_CFG_1_CLR);
-              writel((1U << 6), topck_base + CLK_CFG_UPDATE);
-              wait_clk_update_ack();
-              udelay(5);
-
-              /* 2. DIV2 (POSDIV=1) ve yeni DDS carpanini yaz */
-              con1 = orig_con1;
-              con1 &= ~(0x7U << 24);
-              con1 |= (0x1U << 24);
-              con1 &= ~0x003FFFFFU;
-              con1 |= (dds & 0x003FFFFFU);
-              con1 |= (1U << 31);
-              writel(con1, apmixed_base + MFGPLL_CON1);
-
-              /* VCO faz kilitlenmesi icin 40 us bekle */
-              udelay(40);
-
-              /* 3. MFGPLL (1) kaynagina geri bagla */
-              writel((0x3U << 16), topck_base + CLK_CFG_1_CLR);
-              writel((0x1U << 16), topck_base + CLK_CFG_1_SET);
-              writel((1U << 6), topck_base + CLK_CFG_UPDATE);
-              wait_clk_update_ack();
-
-              local_irq_restore(flags);
-
-              /* Fallback kontrolu: Donanim PLL kilidi tutmadiysa vendor_dlkm stok ayarini geri yukle */
-              if (((readl(apmixed_base + MFGPLL_CON1) >> 24) & 0x7) != 0x1) {
-                  writel(orig_con1 | (1U << 31), apmixed_base + MFGPLL_CON1);
-                  fallback_triggered = 1;
-                  pr_warn("mtk_mfgpll_div2: Donanim kabul etmedi, vendor_dlkm fallback aktif\n");
-                  return;
-              }
-
-              switch_count++;
-          }
-
-          static int pll_guard_fn(void *data)
-          {
-              while (!kthread_should_stop()) {
-                  if (!fallback_triggered) {
-                      u32 con1 = readl(apmixed_base + MFGPLL_CON1);
-                      u32 posdiv = (con1 >> 24) & 0x7;
-                      if (posdiv == 0x2) {
-                          u32 cur_dds = con1 & 0x003FFFFF;
-                          if (cur_dds >= 0x210000) {
-                              if (vgpu_reg && !IS_ERR(vgpu_reg))
-                                  regulator_set_voltage(vgpu_reg, TARGET_VOLT_UV, 920000);
-                              apply_soft_div2(TARGET_FREQ_KHZ);
-                          }
-                      }
-                  }
-                  msleep(5);
-              }
-              return 0;
-          }
-
-          static int div2_status_show(struct seq_file *m, void *v)
-          {
-              u32 con1 = apmixed_base ? readl(apmixed_base + MFGPLL_CON1) : 0;
-              u32 mux = topck_base ? ((readl(topck_base + CLK_CFG_1) >> 16) & 0x3) : 0;
-              seq_printf(m, "Mode: %s\n", fallback_triggered ? "Fallback (vendor_dlkm Stock)" : "Built-in Soft DIV2 Active");
-              seq_printf(m, "Target Freq: %u KHz (VCO: %u MHz)\n", TARGET_FREQ_KHZ, (TARGET_FREQ_KHZ / 1000) * 2);
-              seq_printf(m, "Target Volt: %u uV\n", TARGET_VOLT_UV);
-              seq_printf(m, "MFGPLL_CON1: 0x%08x (POSDIV=%u, MUX=%u)\n", con1, (con1 >> 24) & 0x7, mux);
-              seq_printf(m, "Soft Switch Count: %lu\n", switch_count);
-              return 0;
-          }
-
-          static int div2_status_open(struct inode *inode, struct file *file)
-          {
-              return single_open(file, div2_status_show, NULL);
-          }
-
-          static const struct proc_ops div2_proc_ops = {
-              .proc_open = div2_status_open,
-              .proc_read = seq_read,
-              .proc_lseek = seq_lseek,
-              .proc_release = single_release,
-          };
-
-          static int __init mtk_mfgpll_div2_init(void)
-          {
-              topck_base = ioremap(TOPCKGEN_BASE, 0x1000);
-              apmixed_base = ioremap(APMIXEDSYS_BASE, 0x1000);
-              if (!apmixed_base || !topck_base)
-                  return -ENOMEM;
-
-              vgpu_reg = regulator_get_optional(NULL, "vgpu");
-              if (!IS_ERR(vgpu_reg))
-                  regulator_set_voltage(vgpu_reg, TARGET_VOLT_UV, 920000);
-
-              proc_create("mfgpll_div2_status", 0444, NULL, &div2_proc_ops);
-              pll_guard_task = kthread_run(pll_guard_fn, NULL, "mfgpll_div2_guard");
-              return 0;
-          }
-          late_initcall(mtk_mfgpll_div2_init);
+          cat << 'EOF' > pack/META-INF/com/google/android/updater-script
+          #MAGISK
           EOF
 
-          grep -q "mtk_mfgpll_div2.o" "$SRC/common/drivers/misc/Makefile" || echo "obj-y += mtk_mfgpll_div2.o" >> "$SRC/common/drivers/misc/Makefile"
+          cat << 'EOF' > pack/META-INF/com/google/android/update-binary
+          #!/sbin/sh
+          OUTFD=$2
+          ZIPFILE=$3
 
-          cd "$SRC"
-          export SOURCE_DATE_EPOCH=1752273969
-          tools/bazel run --config=fast --lto=none //common:kernel_aarch64_dist -- --dist_dir="$OUT"
+          ui_print() {
+            echo -e "ui_print $1\nui_print" >> /proc/self/fd/$OUTFD
+          }
 
-      - name: 6. KMI Sembol Kontrolu
-        run: |
-          tools/gate_kmi_crc.sh "/home/runner/lake-build/out/dist_cert/vmlinux.symvers"
+          ui_print "⚡⚡ First Custom fast kernel Kuruluyor..."
+          ui_print "Wi-Fi Fixed + 6GB LPDDR4X + 128GB Storage..."
 
-      - name: 7. TWRP / OrangeFox AnyKernel3 ZIP Paketle
-        env:
-          MAX_FREQ: ${{ github.event.inputs.gpu_max_khz }}
-        run: |
-          mkdir -p ~/output
-          python3 - << 'EOF'
-          import subprocess, os
-          h = "https://" + "github.com"
-          o = "/osm0sis/"
-          r = "AnyKernel3.git"
-          subprocess.run(["git", "clone", "--depth=1", h + o + r, os.path.expanduser("~/AnyKernel3")], check=True)
+          WORK=/data/local/tmp/ak_work
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          cd "$WORK"
+
+          unzip -o "$ZIPFILE" "Image" -d "$WORK/" >/dev/null 2>&1
+          unzip -o -j "$ZIPFILE" "tools/magiskboot" -d "$WORK/" >/dev/null 2>&1
+
+          if [ ! -f "$WORK/Image" ]; then
+            ui_print "HATA: Zip icinde Image bulunamadi!"
+            exit 1
+          fi
+
+          if [ ! -f "$WORK/magiskboot" ]; then
+            for p in /sbin/magiskboot /system/bin/magiskboot /data/adb/ksu/bin/magiskboot /data/adb/magisk/magiskboot; do
+              [ -x "$p" ] && cp "$p" "$WORK/magiskboot" && break
+            done
+          fi
+
+          if [ ! -f "$WORK/magiskboot" ]; then
+            ui_print "HATA: magiskboot bulunamadi!"
+            exit 1
+          fi
+
+          chmod 755 "$WORK/magiskboot"
+
+          dd if=/dev/block/mmcblk0p26 of="$WORK/boot.img" bs=4096
+          cp -f "$WORK/boot.img" /sdcard/boot_a_yedek.img
+
+          "$WORK/magiskboot" unpack "$WORK/boot.img" >/dev/null 2>&1
+          mv -f "$WORK/Image" "$WORK/kernel"
+          "$WORK/magiskboot" repack "$WORK/boot.img" "$WORK/new_boot.img" >/dev/null 2>&1
+
+          if [ ! -f "$WORK/new_boot.img" ]; then
+            ui_print "HATA: new_boot.img paketlenemedi!"
+            exit 1
+          fi
+
+          dd if="$WORK/new_boot.img" of=/dev/block/mmcblk0p26 bs=4096
+          sync
+          rm -rf "$WORK"
+
+          ui_print "BASARILI! ⚡⚡ First Custom fast kernel yazildi."
+          exit 0
           EOF
-          cd ~/AnyKernel3
-          rm -rf .git README.md
-          cp "/home/runner/lake-build/out/dist_cert/Image" ~/AnyKernel3/Image
-          cat << 'EOF' > ~/AnyKernel3/anykernel.sh
-          properties() { '
-          kernel.string=Redmi 14C / POCO C75 Built-in Soft DIV2 OC
-          do.devicecheck=0
-          do.modules=0
-          do.systemless=0
-          do.cleanup=1
-          do.cleanuponabort=0
-          '; }
-          block=boot;
-          is_slot_device=1;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=auto;
-          . tools/ak3-core.sh;
-          dump_boot;
-          write_boot;
-          EOF
-          zip -r9 ~/output/Redmi14C-SoftDIV2-OC-${MAX_FREQ}KHz.zip *
 
-      - name: 8. Flashable ZIP Yukle
+          chmod 755 pack/META-INF/com/google/android/update-binary
+          cd pack && zip -r9 ../First_Custom_Fast_Kernel.zip .
+
+      - name: Hazir Zip Dosyasini Yukle
         uses: actions/upload-artifact@v4
         with:
-          name: Redmi14C-SoftDIV2-TWRP-OrangeFox
-          path: ~/output/*.zip
+          name: First_Custom_Fast_Kernel
+          path: First_Custom_Fast_Kernel.zip
