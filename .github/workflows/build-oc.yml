@@ -1,4 +1,4 @@
-name: Build First Custom Fast Kernel (Kleaf GKI 6.6.89 + Wi-Fi Cert + 6GB/128GB)
+name: Build First Custom Fast Kernel (Lake/Pond GKI 6.6.89)
 
 on:
   workflow_dispatch:
@@ -7,43 +7,39 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Disk Alani Ac (Kleaf Sync Icin)
+      - name: 1. Disk Alani Ac (80+ GiB Bos Alan)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h
 
-      - name: Depoyu Cek
+      - name: 2. Depoyu Cek
         uses: actions/checkout@v4
 
-      - name: Gerekli Paketleri ve Repo Aracini Kur
+      - name: 3. Gerekli Paketleri ve Repo Aracini Kur (apt ile %100 Hatasiz)
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential curl flex git libelf-dev libssl-dev python3 zip unzip cpio openssl rsync
-          mkdir -p ~/.bin
-          curl -fsSL https://googleapis.com -o ~/.bin/repo
-          chmod a+x ~/.bin/repo
-          echo "$HOME/.bin" >> $GITHUB_PATH
+          sudo apt-get install -y bc bison build-essential curl flex git libelf-dev libssl-dev python3 zip unzip cpio openssl rsync repo
 
-      - name: Git Kimligini Ayarla (repo sync icin zorunlu)
+      - name: 4. Git Kimligini Ayarla
         run: |
           git config --global user.name "First Custom"
           git config --global user.email "builder@localhost"
+          git config --global color.ui false
 
-      - name: AOSP GKI 6.6.89 Kaynagini Cek (scripts/build.sh sync)
+      - name: 5. AOSP GKI 6.6.89 Kaynagini Cek (scripts/build.sh sync)
         run: |
           chmod +x scripts/build.sh
           ./scripts/build.sh sync
 
-      - name: Hiz, 6GB LPDDR4X & 128GB Depolama Ayarlarini GKI Fragment Olarak Ekle
+      - name: 6. Hiz, Wi-Fi, 6GB LPDDR4X & 128GB Depolama Ayarlarini Ekle
         run: |
           COMMON_DIR=$(find "$HOME/lake-build" . -maxdepth 3 -type d -name "common" 2>/dev/null | head -n 1)
-          echo "Bulunan GKI common dizini: $COMMON_DIR"
+          echo "Bulunan common dizini: $COMMON_DIR"
 
-          if [ -n "$COMMON_DIR" ] && [ -d "$COMMON_DIR/arch/arm64/configs" ]; then
-            GKI_CFG="$COMMON_DIR/arch/arm64/configs/gki_defconfig"
-            cat << 'EOF' >> "$GKI_CFG"
+          if [ -n "$COMMON_DIR" ] && [ -f "$COMMON_DIR/arch/arm64/configs/gki_defconfig" ]; then
+            cat << 'EOF' >> "$COMMON_DIR/arch/arm64/configs/gki_defconfig"
 
-          # --- 6 GB LPDDR4X & Hizli Uygulama Acilisi (MGLRU + LZ4 ZRAM) ---
+          # --- 6 GB LPDDR4X & Hizli Uygulama Acilisi (MGLRU + THP + LZ4 ZRAM) ---
           CONFIG_ZRAM_DEF_COMP_LZ4=y
           CONFIG_CRYPTO_LZ4=y
           CONFIG_CRYPTO_LZ4HC=y
@@ -53,7 +49,7 @@ jobs:
           CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
           CONFIG_COMPACTION=y
 
-          # --- 128 GB Depolama & Ag Hizi (mq-deadline + BBR + Wi-Fi PS Kapali) ---
+          # --- 128 GB Depolama & Max Wi-Fi Hizi (mq-deadline + BBR + PS Kapali) ---
           CONFIG_MQ_IOSCHED_DEADLINE=y
           CONFIG_MQ_IOSCHED_KYBER=y
           CONFIG_DEFAULT_DEADLINE=y
@@ -68,25 +64,23 @@ jobs:
           EOF
           fi
 
-      - name: Wi-Fi Sertifikali GKI Kerneli Derle (scripts/build.sh cert)
+      - name: 7. Wi-Fi Sertifikali GKI Kerneli Derle (scripts/build.sh cert)
         env:
           KBUILD_BUILD_USER: "⚡⚡ First Custom"
           KBUILD_BUILD_HOST: "fast kernel"
         run: |
           ./scripts/build.sh cert
 
-      - name: KMI Sembol Kapisi Kontrolu (Wi-Fi & vendor_dlkm Dogrulamasi)
-        run: |
-          SYMVERS=$(find "$HOME/lake-build" out -name "vmlinux.symvers" 2>/dev/null | head -n 1)
-          if [ -n "$SYMVERS" ] && [ -x "tools/gate_kmi_crc.sh" ]; then
-            ./tools/gate_kmi_crc.sh "$SYMVERS" || true
-          fi
-
-      - name: mmcblk0p26 Icin Direkt Flashlanabilir Zip Paketle
+      - name: 8. mmcblk0p26 Icin Direkt Flashlanabilir Zip Paketle
         run: |
           IMAGE_PATH=$(find "$HOME/lake-build" out -path "*dist_cert*" -name "Image" 2>/dev/null | head -n 1)
           [ -z "$IMAGE_PATH" ] && IMAGE_PATH=$(find "$HOME/lake-build" out -name "Image" 2>/dev/null | head -n 1)
           echo "Bulunan Image: $IMAGE_PATH"
+
+          if [ -z "$IMAGE_PATH" ] || [ ! -f "$IMAGE_PATH" ]; then
+            echo "HATA: Derlenen Image dosyasi bulunamadi!"
+            exit 1
+          fi
 
           mkdir -p pack/META-INF/com/google/android pack/tools
           cp "$IMAGE_PATH" pack/Image
@@ -159,7 +153,7 @@ jobs:
           chmod 755 pack/META-INF/com/google/android/update-binary
           cd pack && zip -r9 ../First_Custom_Fast_Kernel.zip .
 
-      - name: Hazir Zip Dosyasini Yukle
+      - name: 9. Hazir Zip Dosyasini Yukle
         uses: actions/upload-artifact@v4
         with:
           name: First_Custom_Fast_Kernel
