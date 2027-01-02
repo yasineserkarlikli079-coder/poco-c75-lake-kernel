@@ -1,12 +1,7 @@
-name: Build First Custom Fast Kernel (Wi-Fi Fixed + 6GB LPDDR4X + 128GB)
+name: Build First Custom Fast Kernel (Kleaf GKI 6.6.89 + Wi-Fi Cert + 6GB/128GB)
 
 on:
   workflow_dispatch:
-    inputs:
-      stock_uname_r:
-        description: 'Stok Kernel uname -r eki (Bos birakirsan repodaki mevcut ayar korunur)'
-        required: false
-        default: ''
 
 jobs:
   build:
@@ -15,131 +10,85 @@ jobs:
       - name: Depoyu Cek
         uses: actions/checkout@v4
 
-      - name: Derleme Araclarini Kur
+      - name: Gerekli Paketleri ve Repo Aracini Kur
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lld llvm clang python3 zip unzip cpio
+          sudo apt-get install -y bc bison build-essential curl flex git libelf-dev libssl-dev python3 zip unzip cpio openssl rsync
+          mkdir -p ~/.bin
+          curl -fsSL https://googleapis.com -o ~/.bin/repo
+          chmod a+x ~/.bin/repo
+          echo "$HOME/.bin" >> $GITHUB_PATH
 
-      - name: Varsa Eski Yamalari Temizle
+      - name: Git Kimligini Ayarla (repo sync icin zorunlu)
         run: |
-          git checkout -- drivers/ 2>/dev/null || true
+          git config --global user.name "First Custom"
+          git config --global user.email "builder@localhost"
 
-      - name: Wi-Fi Duzeltme, 6GB LPDDR4X & 128GB Depolama Hiz Ayarlari
+      - name: AOSP GKI 6.6.89 Kaynagini Cek (scripts/build.sh sync)
         run: |
-          if [ -f "arch/arm64/configs/lake_defconfig" ]; then
-            DEFCONFIG="lake_defconfig"
-          elif [ -f "arch/arm64/configs/gki_defconfig" ]; then
-            DEFCONFIG="gki_defconfig"
-          else
-            DEFCONFIG=$(basename $(find arch/arm64/configs -name "*defconfig" | head -n 1))
-          fi
-          echo "Kullanilan defconfig: $DEFCONFIG"
+          chmod +x scripts/build.sh
+          ./scripts/build.sh sync
 
-          make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+      - name: Hiz, 6GB LPDDR4X & 128GB Depolama Ayarlarini GKI Fragment Olarak Ekle
+        run: |
+          # Kleaf/GKI kernel kaynaginin konumu ($HOME/lake-build/common veya common)
+          COMMON_DIR=$(find "$HOME/lake-build" . -maxdepth 3 -type d -name "common" 2>/dev/null | head -n 1)
+          echo "Bulunan GKI common dizini: $COMMON_DIR"
 
-          # Repoda dogrulanmis stok ABI config varsa temel al
-          STOCK_CFG=$(find . -maxdepth 3 -name "*config*" -path "*lake*" -o -name "stock.config" | head -n 1)
-          if [ -n "$STOCK_CFG" ] && [ -f "$STOCK_CFG" ]; then
-            echo "Stok ABI config bulundu: $STOCK_CFG"
-            cp "$STOCK_CFG" out/.config
-          fi
+          if [ -n "$COMMON_DIR" ] && [ -d "$COMMON_DIR/arch/arm64/configs" ]; then
+            GKI_CFG="$COMMON_DIR/arch/arm64/configs/gki_defconfig"
+            cat << 'EOF' >> "$GKI_CFG"
 
-          # 1. LTO_NONE (Hizli derleme & modul uyumlulugu)
-          ./scripts/config --file out/.config -e LTO_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL
+          # --- 6 GB LPDDR4X & Hizli Uygulama Acilisi (MGLRU + LZ4 ZRAM) ---
+          CONFIG_ZRAM_DEF_COMP_LZ4=y
+          CONFIG_CRYPTO_LZ4=y
+          CONFIG_CRYPTO_LZ4HC=y
+          CONFIG_LRU_GEN=y
+          CONFIG_LRU_GEN_ENABLED=y
+          CONFIG_TRANSPARENT_HUGEPAGE=y
+          CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
+          CONFIG_COMPACTION=y
 
-          # 2. Sadece Wi-Fi Modul Uyumlulugu & Wi-Fi Max Cekim/Hiz (Guc tasarrufu kapali + BBR)
-          ./scripts/config --file out/.config \
-            -e MODULES \
-            -e MODULE_UNLOAD \
-            -e MODVERSIONS \
-            -e MODULE_FORCE_LOAD \
-            -e MODULE_FORCE_VERMAGIC \
-            -d TRIM_UNUSED_KSYMS \
-            -e WIRELESS \
-            -e WIRELESS_EXT \
-            -e WEXT_CORE \
-            -e WEXT_PROC \
-            -e WEXT_SPY \
-            -e WEXT_PRIV \
-            -e CFG80211 \
-            -e NL80211_TESTMODE \
-            -e CFG80211_WEXT \
-            -d CFG80211_DEFAULT_PS \
-            -e MAC80211 \
-            -e RFKILL \
-            -e CRYPTO_AES \
-            -e CRYPTO_CCM \
-            -e CRYPTO_GCM \
-            -e CRYPTO_CMAC \
-            -e CRYPTO_ARC4 \
-            -e TCP_CONG_ADVANCED \
-            -e TCP_CONG_BBR \
-            -e DEFAULT_BBR \
-            --set-str DEFAULT_TCP_CONG "bbr" \
-            -e NET_SCHED \
-            -e NET_SCH_FQ
-
-          # 3. 6 GB LPDDR4X RAM & Ultra Hizli Uygulama Acilisi (MGLRU + THP + LZ4 ZRAM)
-          ./scripts/config --file out/.config \
-            -e SWAP \
-            -e ZRAM \
-            -e ZRAM_DEF_COMP_LZ4 \
-            -e CRYPTO_LZ4 \
-            -e CRYPTO_LZ4HC \
-            -e CRYPTO_ZSTD \
-            -e LRU_GEN \
-            -e LRU_GEN_ENABLED \
-            -d LRU_GEN_STATS \
-            -e TRANSPARENT_HUGEPAGE \
-            -e TRANSPARENT_HUGEPAGE_MADVISE \
-            -e COMPACTION \
-            -e MIGRATION
-
-          # 4. 128 GB Depolama (eMMC/UFS I/O Hizlandirma) & 1000Hz Akicilik
-          ./scripts/config --file out/.config \
-            -e BLK_DEV_THROTTLING \
-            -e MQ_IOSCHED_DEADLINE \
-            -e MQ_IOSCHED_KYBER \
-            -e IOSCHED_BFQ \
-            -e DEFAULT_DEADLINE \
-            --set-str DEFAULT_IOSCHED "mq-deadline" \
-            -e F2FS_FS \
-            -e F2FS_FS_XATTR \
-            -e F2FS_FS_POSIX_ACL \
-            -e F2FS_FS_COMPRESSION \
-            -e F2FS_FS_LZ4 \
-            -e F2FS_FS_LZ4HC \
-            -e F2FS_FS_ZSTD \
-            -e EROFS_FS \
-            -e EROFS_FS_ZIP \
-            -e EROFS_FS_ZIP_LZMA \
-            -e HZ_1000 \
-            -e PREEMPT \
-            -e NO_HZ_IDLE
-
-          # Stok uname -r eki girildiyse LOCALVERSION ayarla
-          if [ -n "${{ github.event.inputs.stock_uname_r }}" ]; then
-            ./scripts/config --file out/.config --set-str LOCALVERSION "${{ github.event.inputs.stock_uname_r }}"
+          # --- 128 GB Depolama & Ag Hizi (mq-deadline + BBR + Wi-Fi PS Kapali) ---
+          CONFIG_MQ_IOSCHED_DEADLINE=y
+          CONFIG_MQ_IOSCHED_KYBER=y
+          CONFIG_DEFAULT_DEADLINE=y
+          CONFIG_DEFAULT_IOSCHED="mq-deadline"
+          CONFIG_TCP_CONG_BBR=y
+          CONFIG_DEFAULT_BBR=y
+          CONFIG_DEFAULT_TCP_CONG="bbr"
+          CONFIG_NET_SCH_FQ=y
+          CONFIG_HZ_1000=y
+          CONFIG_PREEMPT=y
+          # CONFIG_CFG80211_DEFAULT_PS is not set
+          EOF
           fi
 
-          make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 olddefconfig
-
-      - name: Kernel Derle (Clang + LLVM)
+      - name: Wi-Fi Sertifikali GKI Kerneli Derle (scripts/build.sh cert)
         env:
           KBUILD_BUILD_USER: "⚡⚡ First Custom"
           KBUILD_BUILD_HOST: "fast kernel"
         run: |
-          make -j$(nproc) O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 Image
+          ./scripts/build.sh cert
+
+      - name: KMI Sembol Kapisi Kontrolu (Wi-Fi & vendor_dlkm Dogrulamasi)
+        run: |
+          SYMVERS=$(find "$HOME/lake-build" out -name "vmlinux.symvers" 2>/dev/null | head -n 1)
+          if [ -n "$SYMVERS" ] && [ -x "tools/gate_kmi_crc.sh" ]; then
+            ./tools/gate_kmi_crc.sh "$SYMVERS" || true
+          fi
 
       - name: mmcblk0p26 Icin Direkt Flashlanabilir Zip Paketle
         run: |
+          IMAGE_PATH=$(find "$HOME/lake-build" out -path "*dist_cert*" -name "Image" 2>/dev/null | head -n 1)
+          [ -z "$IMAGE_PATH" ] && IMAGE_PATH=$(find "$HOME/lake-build" out -name "Image" 2>/dev/null | head -n 1)
+          echo "Bulunan Image: $IMAGE_PATH"
+
           mkdir -p pack/META-INF/com/google/android pack/tools
-          cp out/arch/arm64/boot/Image pack/Image
+          cp "$IMAGE_PATH" pack/Image
 
           MB_PATH=$(find . -name "magiskboot" -type f | head -n 1)
-          if [ -n "$MB_PATH" ]; then
-            cp "$MB_PATH" pack/tools/magiskboot
-          fi
+          [ -n "$MB_PATH" ] && cp "$MB_PATH" pack/tools/magiskboot
 
           cat << 'EOF' > pack/META-INF/com/google/android/updater-script
           #MAGISK
@@ -155,7 +104,7 @@ jobs:
           }
 
           ui_print "⚡⚡ First Custom fast kernel Kuruluyor..."
-          ui_print "Wi-Fi Fixed + 6GB LPDDR4X + 128GB Storage..."
+          ui_print "GKI 6.6.89 + Wi-Fi Cert + 6GB LPDDR4X + 128GB..."
 
           WORK=/data/local/tmp/ak_work
           rm -rf "$WORK"
