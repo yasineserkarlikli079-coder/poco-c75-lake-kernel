@@ -98,7 +98,7 @@ jobs:
               list(ex.map(clone_proj, enumerate(projects, 1)))
           PYEOF
 
-      - name: 6. Wi-Fi Sertifika Yamalari + Hiz, 6GB LPDDR4X & 128GB Ayarlarini Uygula
+      - name: 6. Wi-Fi Sertifika Yamalari & Fragment Ayarlarini Hazirla
         run: |
           REPO_DIR="$PWD"
           BUILD_DIR="$HOME/lake-build"
@@ -118,40 +118,27 @@ jobs:
             cp -rf "$REPO_DIR/certs"/* "$BUILD_DIR/common/certs/" 2>/dev/null || true
           fi
 
-          GKI_CFG="$BUILD_DIR/common/arch/arm64/configs/gki_defconfig"
-          cat << 'EOF' >> "$GKI_CFG"
-
-          # --- 6 GB LPDDR4X & Hizli Uygulama Acilisi (MGLRU + THP + LZ4 ZRAM) ---
+          # Kleaf savedefconfig hatasini onlemek icin ayarlari ayri fragment dosyasina yaz
+          cat << 'EOF' > "$BUILD_DIR/custom_fast.fragment"
           CONFIG_ZRAM_DEF_COMP_LZ4=y
-          CONFIG_CRYPTO_LZ4=y
           CONFIG_CRYPTO_LZ4HC=y
-          CONFIG_LRU_GEN=y
-          CONFIG_LRU_GEN_ENABLED=y
-          CONFIG_TRANSPARENT_HUGEPAGE=y
-          CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
-          CONFIG_COMPACTION=y
-
-          # --- 128 GB Depolama & Max Wi-Fi Hizi (mq-deadline + BBR + PS Kapali) ---
           CONFIG_MQ_IOSCHED_DEADLINE=y
           CONFIG_MQ_IOSCHED_KYBER=y
           CONFIG_DEFAULT_DEADLINE=y
           CONFIG_DEFAULT_IOSCHED="mq-deadline"
-          CONFIG_TCP_CONG_BBR=y
           CONFIG_DEFAULT_BBR=y
           CONFIG_DEFAULT_TCP_CONG="bbr"
-          CONFIG_NET_SCH_FQ=y
           CONFIG_HZ_1000=y
-          CONFIG_PREEMPT=y
           # CONFIG_CFG80211_DEFAULT_PS is not set
           EOF
 
-      - name: 7. Kleaf ile GKI 6.6.89 Kerneli Derle
+      - name: 7. Kleaf ile GKI 6.6.89 Kerneli Derle (Fragment ile Hatasiz)
         env:
           KBUILD_BUILD_USER: "⚡⚡ First Custom"
           KBUILD_BUILD_HOST: "fast kernel"
         run: |
           cd "$HOME/lake-build"
-          tools/bazel run //common:kernel_aarch64_dist -- --dist_dir="$HOME/lake-build/dist_out"
+          tools/bazel run --defconfig_fragment="$HOME/lake-build/custom_fast.fragment" //common:kernel_aarch64_dist -- --dist_dir="$HOME/lake-build/dist_out"
 
       - name: 8. mmcblk0p26 Icin Direkt Flashlanabilir Zip Paketle
         run: |
