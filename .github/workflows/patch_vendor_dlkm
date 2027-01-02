@@ -1,0 +1,111 @@
+name: Patch Stock vendor_dlkm.img Only (1-Min Fast)
+
+on:
+  workflow_dispatch:
+    inputs:
+      gpu_max_khz:
+        description: 'Hedef GPU Frekansi (KHz - Orn: 950000 = 950MHz, 1000000 = 1000MHz)'
+        required: true
+        default: '950000'
+      gpu_max_volt:
+        description: 'Hedef Vgpu Voltaji (uV*100 - Orn: 90000 = 0.90V)'
+        required: true
+        default: '90000'
+
+jobs:
+  patch-vdlkm-fast:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 1. Araclari Kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils python3 zip unzip
+
+      - name: 2. Repoyu Cek
+        uses: actions/checkout@v4
+
+      - name: 3. stok_vendor_dlkm.img Dosyasini DIV2 + Ozel Frekans Yamala
+        env:
+          MAX_FREQ: ${{ github.event.inputs.gpu_max_khz }}
+          MAX_VOLT: ${{ github.event.inputs.gpu_max_volt }}
+        run: |
+          if [ ! -f "stok_vendor_dlkm.img" ]; then
+            echo "HATA: Repoda stok_vendor_dlkm.img bulunamadi! Once kok dizine yukleyin."
+            exit 1
+          fi
+
+          mkdir -p ~/vdlkm_work/extracted ~/output/patched_ko
+          fsck.erofs --extract="$HOME/vdlkm_work/extracted" stok_vendor_dlkm.img
+
+          python3 - << 'EOF'
+          import os, glob, struct, shutil
+
+          target_khz = int(os.environ["MAX_FREQ"])
+          target_volt = int(os.environ["MAX_VOLT"])
+          target_bytes = struct.pack("<I", target_khz)
+          volt_bytes = struct.pack("<I", target_volt)
+
+          old_freqs = [823000, 850000, 900000]
+          old_volts = [82500, 85000, 86250, 87500, 88750]
+
+          ko_files = glob.glob(os.path.expanduser("~/vdlkm_work/extracted/**/*gpu*.ko"), recursive=True) + \
+                     glob.glob(os.path.expanduser("~/vdlkm_work/extracted/**/*ged*.ko"), recursive=True)
+
+          for ko in set(ko_files):
+              with open(ko, "rb") as f:
+                  data = bytearray(f.read())
+              orig_len = len(data)
+              patched = False
+
+              for of in old_freqs:
+                  ob = struct.pack("<I", of)
+                  if ob in data:
+                      data = data.replace(ob, target_bytes)
+                      patched = True
+
+              for ov in old_volts:
+                  vb = struct.pack("<I", ov)
+                  if vb in data:
+                      data = data.replace(vb, volt_bytes)
+                      patched = True
+
+              for i in range(0, len(data) - 8, 4):
+                  w1, w2 = struct.unpack_from("<II", data, i)
+                  if ((w1 >> 5) & 0xFFFF) == 0xBBA0 and ((w2 >> 5) & 0xFFFF) == 0x000D:
+                      w1_new = (w1 & ~(0xFFFF << 5)) | (0xC8E0 << 5)
+                      w2_new = (w2 & ~(0xFFFF << 5)) | (0x0010 << 5)
+                      struct.pack_into("<II", data, i, w1_new, w2_new)
+                      patched = True
+
+              if patched and len(data) == orig_len:
+                  with open(ko, "wb") as f:
+                      f.write(data)
+                  shutil.copy2(ko, os.path.expanduser("~/output/patched_ko/"))
+                  print(f"Yamalandi: {os.path.basename(ko)} -> {target_khz} KHz @ {target_volt}")
+          EOF
+
+          cat << 'EOF' > ~/vdlkm_work/file_contexts
+          /                   u:object_r:vendor_file:s0
+          /vendor_dlkm(/.*)?  u:object_r:vendor_file:s0
+          EOF
+
+          mkfs.erofs -zlz4hc --file-contexts="$HOME/vdlkm_work/file_contexts" --mount-point=/vendor_dlkm "$HOME/output/vendor_dlkm_div2_${MAX_FREQ}KHz.img" "$HOME/vdlkm_work/extracted"
+
+          mkdir -p ~/ksu_pkg/vendor_dlkm/lib/modules
+          cp ~/output/patched_ko/*.ko ~/ksu_pkg/vendor_dlkm/lib/modules/ 2>/dev/null || true
+          cat << EOF > ~/ksu_pkg/module.prop
+          id=redmi14c_vdlkm_div2
+          name=Redmi 14C Patched vendor_dlkm DIV2 (${MAX_FREQ} KHz @ ${MAX_VOLT})
+          version=v1.0
+          versionCode=1
+          author=CustomBuild
+          description=Patched Stock vendor_dlkm GPU Modules (${MAX_FREQ} KHz + MFGPLL Unlock)
+          EOF
+          cd ~/ksu_pkg
+          zip -r9 "$HOME/output/KSU-Patched-vendor_dlkm-${MAX_FREQ}KHz.zip" *
+
+      - name: 4. Ciktilarini Artifacts Olarak Yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Patched-Vendor-DLKM-Only
+          path: ~/output/*
