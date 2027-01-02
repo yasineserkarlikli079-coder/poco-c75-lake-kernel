@@ -21,10 +21,10 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
           sudo apt-get clean
 
-      - name: 2. Gerekli Paketleri Kur
+      - name: 2. Gerekli Paketleri Kur (Clang + LLD Dahil)
         run: |
           sudo apt-get update
-          sudo apt-get install -y git python3 curl openssl bc bison flex libssl-dev libelf-dev zip unzip erofs-utils cpio repo
+          sudo apt-get install -y git python3 curl openssl bc bison flex libssl-dev libelf-dev zip unzip erofs-utils cpio repo clang lld llvm
 
       - name: 3. Repoyu Cek (stok_vendor_dlkm.img Dahil)
         uses: actions/checkout@v4
@@ -186,9 +186,11 @@ jobs:
           EOF
 
           SRC="/home/runner/lake-build/src"
+          OUT="/home/runner/lake-build/out/dist_cert"
           cd "$SRC/common"
           ./scripts/kconfig/merge_config.sh -m arch/arm64/configs/gki_defconfig
           make -j$(nproc) ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig modules_prepare
+          cp "$OUT/vmlinux.symvers" "$SRC/common/Module.symvers" || true
           make -j$(nproc) -C "$SRC/common" M="$HOME/div2_mod" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules
 
       - name: 8. Repodaki stok_vendor_dlkm.img Dosyasini DIV2 + Ozel Frekans Yamala
